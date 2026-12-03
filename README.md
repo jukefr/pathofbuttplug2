@@ -5,6 +5,7 @@
 ![Bun](https://img.shields.io/badge/Bun-000000?style=flat-square&logo=bun&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white)
 ![Linux](https://img.shields.io/badge/Audio%20Detect-Linux-FCC624?style=flat-square&logo=linux&logoColor=black)
+[![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](https://github.com/jukefr/pathofbuttplug2/blob/main/LICENSE)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-Support-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white)](https://ko-fi.com/cmoswipe)
 
 Connects to [Intiface Central](https://intiface.com/central/) via `buttplug` and triggers haptic profiles by tier when Path of Exile 2 loot filter tones are detected on Linux or emitted manually.
