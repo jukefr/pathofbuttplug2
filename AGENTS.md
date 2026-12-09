@@ -9,6 +9,6 @@
 
 ## Guardrails
 - Keep PoE2 detection strictly passive (audio, `Client.txt`, screen RGB); never add memory reading, injection, or packet sniffing.
-- Keep `#[cfg(windows)]` and `#[cfg(target_os = "linux")]` paths (`src/audio_capture.rs`, `src/screen.rs`, `src/filter.rs`, `src/updater.rs`) compiling and clippy-clean on both `ubuntu-latest` and `windows-latest`.
+- Keep platform-conditional `#[cfg(...)]` code across `src/` (`audio_capture`, `screen`, `filter`, `log_watcher`, `config`, `updater`, `tui`, `main`) compiling and clippy-clean on both `ubuntu-latest` and `windows-latest`.
 - Preserve safety intensity clamping, emergency stop behavior, and SHA-256 checksum checks in `src/updater.rs`, `install.sh`, and `install.ps1`.
-- Never commit secrets or personal config/log files; bump `Cargo.toml` and `Cargo.lock` together before pushing a `v*` tag (`.github/workflows/release.yml` publishes on tag push, and direct pushes need `gh release edit` for release notes).
+- Never commit secrets or personal config/log files, and keep `Cargo.toml` and `Cargo.lock` in sync before pushing a `v*` release tag.

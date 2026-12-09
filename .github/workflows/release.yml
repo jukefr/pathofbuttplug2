@@ -156,6 +156,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          fetch-tags: true
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -170,15 +174,28 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
-          set -- gh release create "${GITHUB_REF_NAME}" \
+          tag="${GITHUB_REF_NAME}"
+          tag_type="$(git for-each-ref --format='%(objecttype)' "refs/tags/${tag}")"
+          notes_file=""
+          if [ "${tag_type}" = "tag" ]; then
+            git for-each-ref --format='%(contents)' "refs/tags/${tag}" > release-notes.md
+            if [ -s release-notes.md ]; then
+              notes_file="release-notes.md"
+            fi
+          fi
+          set -- gh release create "${tag}" \
             artifacts/*.tar.gz \
             artifacts/*.zip \
             artifacts/SHA256SUMS.txt \
             --repo "${GH_REPO}" \
-            --title "${GITHUB_REF_NAME}" \
-            --verify-tag \
-            --generate-notes
-          case "${GITHUB_REF_NAME}" in
+            --title "${tag}" \
+            --verify-tag
+          if [ -n "${notes_file}" ]; then
+            set -- "$@" --notes-file "${notes_file}"
+          else
+            set -- "$@" --generate-notes
+          fi
+          case "${tag}" in
             *-*) set -- "$@" --prerelease ;;
           esac
           "$@"

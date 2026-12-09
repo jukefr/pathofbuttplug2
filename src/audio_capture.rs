@@ -185,6 +185,61 @@ pub fn decode_pcm32le_to_mono(bytes: &[u8], channels: usize) -> Vec<f32> {
     out
 }
 
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WindowsSourceTarget {
+    Auto,
+    Default,
+    ProcessName(String),
+    ProcessId(u32),
+    WasapiIndex(usize),
+    DeviceName(String),
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_windows_source_target(requested: &str) -> WindowsSourceTarget {
+    let req = requested.trim();
+    if req.is_empty() || req.eq_ignore_ascii_case("default") {
+        return WindowsSourceTarget::Default;
+    }
+    if req.eq_ignore_ascii_case("auto") {
+        return WindowsSourceTarget::Auto;
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(req, "pid:")
+        && let Ok(pid) = rest.trim().parse::<u32>()
+        && pid > 0
+    {
+        return WindowsSourceTarget::ProcessId(pid);
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(req, "wasapi:")
+        && let Ok(idx) = rest.trim().parse::<usize>()
+    {
+        return WindowsSourceTarget::WasapiIndex(idx);
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(req, "process:") {
+        let mut clean = rest.trim();
+        // Strip display suffix like " (PID 1234)" emitted by `poe2-buttplug devices`.
+        if let Some(pos) = clean.to_ascii_lowercase().rfind(" (pid ") {
+            clean = clean[..pos].trim();
+        }
+        if clean.is_empty() {
+            return WindowsSourceTarget::Auto;
+        }
+        return WindowsSourceTarget::ProcessName(clean.to_string());
+    }
+    WindowsSourceTarget::DeviceName(req.to_string())
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LivenessAction {
@@ -196,8 +251,9 @@ enum LivenessAction {
 struct CaptureLivenessMonitor {
     interval: std::time::Duration,
     last_checked: std::time::Instant,
-    watched_pid: Option<u32>,
+    watched_process: Option<(u32, Option<String>)>,
     tracked_default_device_id: Option<String>,
+    awaiting_process_attach: bool,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -205,28 +261,35 @@ impl CaptureLivenessMonitor {
     fn new(
         interval: std::time::Duration,
         now: std::time::Instant,
-        watched_pid: Option<u32>,
+        watched_process: Option<(u32, Option<String>)>,
         tracked_default_device_id: Option<String>,
+        awaiting_process_attach: bool,
     ) -> Self {
         Self {
             interval,
             last_checked: now,
-            watched_pid,
+            watched_process,
             tracked_default_device_id,
+            awaiting_process_attach,
         }
     }
 
-    fn poll<F, G>(
+    fn poll<F, G, H>(
         &mut self,
         now: std::time::Instant,
-        is_pid_alive: F,
+        is_process_alive: F,
         current_default_device_id: G,
+        find_pending_process: H,
     ) -> LivenessAction
     where
-        F: FnOnce(u32) -> bool,
+        F: FnOnce(u32, Option<&str>) -> bool,
         G: FnOnce() -> Option<String>,
+        H: FnOnce() -> Option<u32>,
     {
-        if self.watched_pid.is_none() && self.tracked_default_device_id.is_none() {
+        if self.watched_process.is_none()
+            && self.tracked_default_device_id.is_none()
+            && !self.awaiting_process_attach
+        {
             return LivenessAction::Continue;
         }
         if now.saturating_duration_since(self.last_checked) < self.interval {
@@ -234,14 +297,20 @@ impl CaptureLivenessMonitor {
         }
         self.last_checked = now;
 
-        if let Some(pid) = self.watched_pid
-            && !is_pid_alive(pid)
+        if let Some((pid, ref expected_name)) = self.watched_process
+            && !is_process_alive(pid, expected_name.as_deref())
         {
             return LivenessAction::Reattach;
         }
         if let Some(ref old_id) = self.tracked_default_device_id
             && let Some(cur_id) = current_default_device_id()
             && &cur_id != old_id
+        {
+            return LivenessAction::Reattach;
+        }
+        if self.watched_process.is_none()
+            && self.awaiting_process_attach
+            && find_pending_process().is_some()
         {
             return LivenessAction::Reattach;
         }
@@ -374,7 +443,7 @@ mod linux {
             }
             return (None, "@DEFAULT_MONITOR@".into());
         }
-        if let Some(proc_query) = req.strip_prefix("process:") {
+        if let Some(proc_query) = strip_prefix_ignore_ascii_case(req, "process:") {
             let q = proc_query.trim().to_lowercase();
             if !q.is_empty()
                 && let Some((node_id, _)) = find_pipewire_app_streams(&q).into_iter().next()
@@ -383,7 +452,7 @@ mod linux {
             }
             return (None, "@DEFAULT_MONITOR@".into());
         }
-        if let Some(node_id) = req.strip_prefix("pw-node:") {
+        if let Some(node_id) = strip_prefix_ignore_ascii_case(req, "pw-node:") {
             let id = node_id.split_whitespace().next().unwrap_or(node_id).trim();
             return (Some(id.to_string()), "@DEFAULT_MONITOR@".into());
         }
@@ -609,9 +678,10 @@ mod linux {
 #[cfg(windows)]
 mod windows_wasapi {
     use super::*;
-    use std::collections::VecDeque;
-    use std::sync::Arc;
+    use anyhow::bail;
+    use std::collections::{HashSet, VecDeque};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, System};
     use tokio::time::{Duration, sleep};
     use wasapi::{
@@ -632,12 +702,29 @@ mod windows_wasapi {
         lower.starts_with("pathofexile") && lower.ends_with(".exe")
     }
 
-    pub(super) fn is_pid_alive(pid: u32) -> bool {
+    pub(super) fn is_process_alive(pid: u32, expected_name: Option<&str>) -> bool {
         let refreshes = RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing());
         let Ok(system) = System::new_with_specifics(refreshes) else {
             return true;
         };
-        system.process(Pid::from_u32(pid)).is_some()
+        let Some(proc_info) = system.process(Pid::from_u32(pid)) else {
+            return false;
+        };
+        match expected_name {
+            Some(expected) => proc_info
+                .name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(expected),
+            None => true,
+        }
+    }
+
+    fn find_process_name_by_pid(pid: u32) -> Option<String> {
+        let refreshes = RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing());
+        let system = System::new_with_specifics(refreshes).ok()?;
+        system
+            .process(Pid::from_u32(pid))
+            .map(|p| p.name().to_string_lossy().into_owned())
     }
 
     fn current_default_render_device_id() -> Option<String> {
@@ -651,17 +738,18 @@ mod windows_wasapi {
         let _ = initialize_mta();
 
         if let Ok(enumerator) = DeviceEnumerator::new() {
-            let default_name = enumerator
+            let default_id = enumerator
                 .get_default_device(Direction::Render)
                 .ok()
-                .and_then(|d| d.get_friendlyname().ok());
+                .and_then(|d| d.get_id().ok());
 
             if let Ok(collection) = enumerator.get_device_collection(Direction::Render) {
                 for (idx, item) in (&collection).into_iter().enumerate() {
                     if let Ok(dev) = item
                         && let Ok(name) = dev.get_friendlyname()
                     {
-                        let is_default = default_name.as_deref() == Some(name.as_str());
+                        let dev_id = dev.get_id().ok();
+                        let is_default = default_id.is_some() && dev_id == default_id;
                         results.push(AudioSourceInfo {
                             id: format!("wasapi:{idx}"),
                             name,
@@ -673,7 +761,7 @@ mod windows_wasapi {
             }
         }
 
-        if let Some((pid, pname)) = find_process_pid(None) {
+        if let Some((pid, pname)) = find_process_pid(None, None) {
             results.push(AudioSourceInfo {
                 id: format!("pid:{pid}"),
                 name: format!("process:{pname} (PID {pid})"),
@@ -685,19 +773,26 @@ mod windows_wasapi {
         results
     }
 
-    fn find_process_pid(custom_query: Option<&str>) -> Option<(u32, String)> {
+    fn find_process_pid(
+        custom_query: Option<&str>,
+        skip_pids: Option<&HashSet<u32>>,
+    ) -> Option<(u32, String)> {
         let refreshes = RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing());
         let system = System::new_with_specifics(refreshes).ok()?;
+        let query_lower = custom_query.map(str::to_lowercase);
 
         for proc_info in system.processes().values() {
+            let pid = proc_info.pid().as_u32();
+            if skip_pids.is_some_and(|skip| skip.contains(&pid)) {
+                continue;
+            }
             let name = proc_info.name().to_string_lossy();
-            let lower = name.to_lowercase();
-            let matched = match custom_query {
-                Some(q) => lower.contains(&q.to_lowercase()),
+            let matched = match &query_lower {
+                Some(q) => name.to_lowercase().contains(q),
                 None => is_poe2_exe(&name),
             };
             if matched {
-                return Some((proc_info.pid().as_u32(), name.into_owned()));
+                return Some((pid, name.into_owned()));
             }
         }
         None
@@ -711,6 +806,9 @@ mod windows_wasapi {
         mut shutdown: watch::Receiver<bool>,
     ) {
         let mut backoff_ms = 500_u64;
+        // Track PIDs where per-process WASAPI loopback activation failed (e.g. older Windows 10)
+        // so fallback mode does not thrash re-attaching every 2 seconds.
+        let failed_process_pids = Arc::new(Mutex::new(HashSet::<u32>::new()));
 
         loop {
             if *shutdown.borrow() {
@@ -722,9 +820,17 @@ mod windows_wasapi {
             let req = requested_source.clone();
             let tx_clone = tx.clone();
             let status_clone = status_tx.clone();
+            let failed_pids_clone = failed_process_pids.clone();
 
             let mut handle = tokio::task::spawn_blocking(move || {
-                run_wasapi_blocking(&req, sample_rate, tx_clone, status_clone, thread_stop)
+                run_wasapi_blocking(
+                    &req,
+                    sample_rate,
+                    tx_clone,
+                    status_clone,
+                    thread_stop,
+                    failed_pids_clone,
+                )
             });
 
             let result = tokio::select! {
@@ -786,12 +892,28 @@ mod windows_wasapi {
         }
     }
 
+    fn try_init_process_loopback(pid: u32, desired_format: &WaveFormat) -> Result<AudioClient> {
+        let mut app_client = AudioClient::new_application_loopback_client(pid, true)
+            .with_context(|| format!("Failed to activate WASAPI process loopback for PID {pid}"))?;
+        let mode = StreamMode::EventsShared {
+            autoconvert: true,
+            buffer_duration_hns: 0,
+        };
+        app_client
+            .initialize_client(desired_format, Direction::Capture, mode, None)
+            .with_context(|| {
+                format!("Failed to initialize WASAPI process loopback for PID {pid}")
+            })?;
+        Ok(app_client)
+    }
+
     fn run_wasapi_blocking(
         requested_source: &str,
         preferred_sample_rate: u32,
         tx: mpsc::Sender<AudioChunk>,
         status_tx: watch::Sender<CaptureStatus>,
         stop_flag: Arc<AtomicBool>,
+        failed_process_pids: Arc<Mutex<HashSet<u32>>>,
     ) -> Result<()> {
         let _ = initialize_mta();
 
@@ -808,38 +930,66 @@ mod windows_wasapi {
         let mut blockalign = desired_format.get_blockalign() as usize;
         let mut captured_fmt = CapturedFormat::Float32;
 
-        let req = requested_source.trim();
+        let target = parse_windows_source_target(requested_source);
         let mut selected_label = String::new();
         let mut backend_name = "wasapi-loopback".to_string();
-        let mut watched_pid: Option<u32> = None;
+        let mut watched_process: Option<(u32, Option<String>)> = None;
         let mut tracked_default_device_id: Option<String> = None;
         let mut use_event_mode = false;
 
-        // Attempt per-process WASAPI Application Loopback when source is "auto" or "process:<name>".
+        // Attempt per-process WASAPI Application Loopback when targeting Auto, ProcessName, or ProcessId.
         let mut maybe_client: Option<AudioClient> = None;
-        if req.eq_ignore_ascii_case("auto") || req.starts_with("process:") {
-            let query = req
-                .strip_prefix("process:")
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if let Some((pid, pname)) = find_process_pid(query)
-                && let Ok(mut app_client) = AudioClient::new_application_loopback_client(pid, true)
-            {
-                let mode = StreamMode::EventsShared {
-                    autoconvert: true,
-                    buffer_duration_hns: 0,
+        let pending_process_query: Option<Option<String>> = match &target {
+            WindowsSourceTarget::Auto => Some(None),
+            WindowsSourceTarget::ProcessName(q) => Some(Some(q.clone())),
+            _ => None,
+        };
+
+        match &target {
+            WindowsSourceTarget::ProcessId(pid) => {
+                let Some(pname) = find_process_name_by_pid(*pid) else {
+                    bail!("Windows process PID {pid} is not running");
                 };
-                if app_client
-                    .initialize_client(&desired_format, Direction::Capture, mode, None)
-                    .is_ok()
-                {
-                    backend_name = "wasapi-process-loopback".into();
-                    selected_label = format!("process:{pname} (PID {pid})");
-                    watched_pid = Some(pid);
-                    use_event_mode = true;
-                    maybe_client = Some(app_client);
+                let app_client = try_init_process_loopback(*pid, &desired_format)?;
+                backend_name = "wasapi-process-loopback".into();
+                selected_label = format!("process:{pname} (PID {pid})");
+                watched_process = Some((*pid, Some(pname)));
+                use_event_mode = true;
+                maybe_client = Some(app_client);
+            }
+            WindowsSourceTarget::Auto | WindowsSourceTarget::ProcessName(_) => {
+                let query = match &target {
+                    WindowsSourceTarget::ProcessName(q) => Some(q.as_str()),
+                    _ => None,
+                };
+                let skip_snapshot = failed_process_pids
+                    .lock()
+                    .ok()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                if let Some((pid, pname)) = find_process_pid(query, Some(&skip_snapshot)) {
+                    match try_init_process_loopback(pid, &desired_format) {
+                        Ok(app_client) => {
+                            backend_name = "wasapi-process-loopback".into();
+                            selected_label = format!("process:{pname} (PID {pid})");
+                            watched_process = Some((pid, Some(pname)));
+                            use_event_mode = true;
+                            maybe_client = Some(app_client);
+                        }
+                        Err(_) => {
+                            if let Ok(mut failed) = failed_process_pids.lock() {
+                                if failed.len() > 64 {
+                                    failed.clear();
+                                }
+                                failed.insert(pid);
+                            }
+                        }
+                    }
                 }
             }
+            WindowsSourceTarget::Default
+            | WindowsSourceTarget::WasapiIndex(_)
+            | WindowsSourceTarget::DeviceName(_) => {}
         }
 
         // Fall back to standard WASAPI render-device loopback (captures system output audio).
@@ -850,33 +1000,48 @@ mod windows_wasapi {
             None => {
                 let enumerator =
                     DeviceEnumerator::new().context("Failed to create WASAPI DeviceEnumerator")?;
-                let using_default = req.is_empty()
-                    || req.eq_ignore_ascii_case("auto")
-                    || req.eq_ignore_ascii_case("default")
-                    || req.starts_with("process:");
 
-                let device = if !using_default {
-                    let req_lower = req.to_lowercase();
-                    let collection = enumerator
-                        .get_device_collection(Direction::Render)
-                        .context("Failed to list WASAPI output devices")?;
-                    let mut found = None;
-                    for item in &collection {
-                        if let Ok(dev) = item
-                            && let Ok(name) = dev.get_friendlyname()
-                            && name.to_lowercase().contains(&req_lower)
-                        {
-                            found = Some(dev);
-                            break;
-                        }
+                let device = match &target {
+                    WindowsSourceTarget::WasapiIndex(idx) => {
+                        let idx_u32 = u32::try_from(*idx).with_context(|| {
+                            format!("Invalid Windows audio device index wasapi:{idx}")
+                        })?;
+                        let collection = enumerator
+                            .get_device_collection(Direction::Render)
+                            .context("Failed to list WASAPI output devices")?;
+                        collection.get_device_at_index(idx_u32).with_context(|| {
+                            format!("No Windows output audio device at index wasapi:{idx}")
+                        })?
                     }
-                    found.context(format!("No Windows output audio device matching '{req}'"))?
-                } else {
-                    let dev = enumerator.get_default_device(Direction::Render).context(
-                        "Failed to get default Windows playback device for WASAPI loopback",
-                    )?;
-                    tracked_default_device_id = dev.get_id().ok();
-                    dev
+                    WindowsSourceTarget::DeviceName(req_name) => {
+                        let req_lower = req_name.to_lowercase();
+                        let collection = enumerator
+                            .get_device_collection(Direction::Render)
+                            .context("Failed to list WASAPI output devices")?;
+                        let mut found = None;
+                        for item in &collection {
+                            if let Ok(dev) = item
+                                && let Ok(name) = dev.get_friendlyname()
+                                && name.to_lowercase().contains(&req_lower)
+                            {
+                                found = Some(dev);
+                                break;
+                            }
+                        }
+                        found.with_context(|| {
+                            format!("No Windows output audio device matching '{req_name}'")
+                        })?
+                    }
+                    WindowsSourceTarget::Auto
+                    | WindowsSourceTarget::Default
+                    | WindowsSourceTarget::ProcessName(_)
+                    | WindowsSourceTarget::ProcessId(_) => {
+                        let dev = enumerator.get_default_device(Direction::Render).context(
+                            "Failed to get default Windows playback device for WASAPI loopback",
+                        )?;
+                        tracked_default_device_id = dev.get_id().ok();
+                        dev
+                    }
                 };
 
                 selected_label = device
@@ -957,13 +1122,16 @@ mod windows_wasapi {
         });
 
         const LIVENESS_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+        const MAX_PACKETS_PER_TICK: usize = 64;
         let mut sample_queue = VecDeque::<u8>::with_capacity(blockalign * 4096);
         let mut idle_ms: u64 = 0;
+        let awaiting_process_attach = watched_process.is_none() && pending_process_query.is_some();
         let mut liveness = CaptureLivenessMonitor::new(
             LIVENESS_CHECK_INTERVAL,
             std::time::Instant::now(),
-            watched_pid,
+            watched_process,
             tracked_default_device_id,
+            awaiting_process_attach,
         );
 
         while !stop_flag.load(Ordering::Relaxed) {
@@ -978,7 +1146,10 @@ mod windows_wasapi {
             };
 
             let mut read_any_packet = false;
-            loop {
+            for _ in 0..MAX_PACKETS_PER_TICK {
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
                 let next = capture_client
                     .get_next_packet_size()
                     .context("WASAPI get_next_packet_size failed")?
@@ -986,10 +1157,15 @@ mod windows_wasapi {
                 if next == 0 {
                     break;
                 }
-                read_any_packet = true;
+                let before_len = sample_queue.len();
                 capture_client
                     .read_from_device_to_deque(&mut sample_queue)
                     .context("WASAPI loopback read failed")?;
+                if sample_queue.len() == before_len {
+                    // Guard against WASAPI returning 0 frames while next > 0.
+                    break;
+                }
+                read_any_packet = true;
             }
 
             let usable = sample_queue.len() - (sample_queue.len() % blockalign);
@@ -1018,12 +1194,22 @@ mod windows_wasapi {
             }
 
             // Periodically check on wall-clock time (regardless of whether packets are arriving)
-            // if a watched PoE2 PID exited or the Windows default render device changed.
+            // if a watched PoE2 PID exited, the Windows default render device changed, or a
+            // requested process launched while running on fallback loopback.
             if !stop_flag.load(Ordering::Relaxed)
                 && liveness.poll(
                     std::time::Instant::now(),
-                    is_pid_alive,
+                    is_process_alive,
                     current_default_render_device_id,
+                    || {
+                        let query = pending_process_query.as_ref()?.as_deref();
+                        let skip_snapshot = failed_process_pids
+                            .lock()
+                            .ok()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        find_process_pid(query, Some(&skip_snapshot)).map(|(pid, _)| pid)
+                    },
                 ) == LivenessAction::Reattach
             {
                 let _ = audio_client.stop_stream();
@@ -1108,11 +1294,60 @@ mod tests {
     }
 
     #[test]
+    fn parses_windows_source_targets_including_devices_output_formats() {
+        assert_eq!(
+            parse_windows_source_target(""),
+            WindowsSourceTarget::Default
+        );
+        assert_eq!(
+            parse_windows_source_target("DEFAULT"),
+            WindowsSourceTarget::Default
+        );
+        assert_eq!(
+            parse_windows_source_target("auto"),
+            WindowsSourceTarget::Auto
+        );
+        assert_eq!(
+            parse_windows_source_target("wasapi:0"),
+            WindowsSourceTarget::WasapiIndex(0)
+        );
+        assert_eq!(
+            parse_windows_source_target("WASAPI:2"),
+            WindowsSourceTarget::WasapiIndex(2)
+        );
+        assert_eq!(
+            parse_windows_source_target("pid:8412"),
+            WindowsSourceTarget::ProcessId(8412)
+        );
+        assert_eq!(
+            parse_windows_source_target("Process:PathOfExile"),
+            WindowsSourceTarget::ProcessName("PathOfExile".into())
+        );
+        assert_eq!(
+            parse_windows_source_target("process:PathOfExileSteam.exe (PID 8412)"),
+            WindowsSourceTarget::ProcessName("PathOfExileSteam.exe".into())
+        );
+        assert_eq!(
+            parse_windows_source_target("process:"),
+            WindowsSourceTarget::Auto
+        );
+        assert_eq!(
+            parse_windows_source_target("Speakers (Realtek Audio)"),
+            WindowsSourceTarget::DeviceName("Speakers (Realtek Audio)".into())
+        );
+    }
+
+    #[test]
     fn liveness_monitor_detects_default_device_change_on_wall_clock_interval() {
         let start = std::time::Instant::now();
         let interval = std::time::Duration::from_secs(2);
-        let mut monitor =
-            CaptureLivenessMonitor::new(interval, start, None, Some("endpoint-old".to_string()));
+        let mut monitor = CaptureLivenessMonitor::new(
+            interval,
+            start,
+            None,
+            Some("endpoint-old".to_string()),
+            false,
+        );
 
         let mut probes = 0usize;
         // Simulate active 12ms audio packets arriving continuously for 1.98s: never probes early.
@@ -1120,11 +1355,12 @@ mod tests {
             let now = start + std::time::Duration::from_millis(step * 12);
             let action = monitor.poll(
                 now,
-                |_| unreachable!("PID probe should not run when watched_pid is None"),
+                |_, _| unreachable!("PID probe should not run when watched_process is None"),
                 || {
                     probes += 1;
                     Some("endpoint-new".to_string())
                 },
+                || unreachable!("pending process probe should not run when awaiting is false"),
             );
             assert_eq!(action, LivenessAction::Continue);
         }
@@ -1133,35 +1369,44 @@ mod tests {
         // At 2.004s, probe fires even though packets kept arriving, and detects the new default device.
         let action = monitor.poll(
             start + std::time::Duration::from_millis(167 * 12),
-            |_| unreachable!(),
+            |_, _| unreachable!(),
             || {
                 probes += 1;
                 Some("endpoint-new".to_string())
             },
+            || unreachable!(),
         );
         assert_eq!(probes, 1);
         assert_eq!(action, LivenessAction::Reattach);
     }
 
     #[test]
-    fn liveness_monitor_detects_pid_exit_and_handles_edge_cases() {
+    fn liveness_monitor_detects_pid_exit_late_process_launch_and_handles_edge_cases() {
         let start = std::time::Instant::now();
         let interval = std::time::Duration::from_secs(2);
-        let mut monitor = CaptureLivenessMonitor::new(interval, start, Some(4242), None);
+        let mut monitor = CaptureLivenessMonitor::new(
+            interval,
+            start,
+            Some((4242, Some("PathOfExileSteam.exe".into()))),
+            None,
+            false,
+        );
 
-        // First wall-clock interval: process is still alive.
+        // First wall-clock interval: process is still alive with matching name.
         let mut pid_checks = 0usize;
         assert_eq!(
             monitor.poll(
                 start + std::time::Duration::from_secs(2),
-                |pid| {
+                |pid, name| {
                     assert_eq!(pid, 4242);
+                    assert_eq!(name, Some("PathOfExileSteam.exe"));
                     pid_checks += 1;
                     true
                 },
                 || unreachable!(
                     "device probe should not run when tracked_default_device_id is None"
                 ),
+                || unreachable!("pending process probe should not run while watching a PID"),
             ),
             LivenessAction::Continue
         );
@@ -1171,10 +1416,11 @@ mod tests {
         assert_eq!(
             monitor.poll(
                 start + std::time::Duration::from_secs(3),
-                |_| {
+                |_, _| {
                     pid_checks += 1;
                     false
                 },
+                || unreachable!(),
                 || unreachable!(),
             ),
             LivenessAction::Continue
@@ -1182,50 +1428,86 @@ mod tests {
         assert_eq!(
             monitor.poll(
                 start,
-                |_| {
+                |_, _| {
                     pid_checks += 1;
                     false
                 },
+                || unreachable!(),
                 || unreachable!(),
             ),
             LivenessAction::Continue
         );
         assert_eq!(pid_checks, 1);
 
-        // Next interval: watched PID exited -> Reattach.
+        // Next interval: watched PID exited (or was reused by another exe) -> Reattach.
         assert_eq!(
             monitor.poll(
                 start + std::time::Duration::from_secs(4),
-                |pid| {
+                |pid, _| {
                     assert_eq!(pid, 4242);
                     pid_checks += 1;
                     false
                 },
+                || unreachable!(),
                 || unreachable!(),
             ),
             LivenessAction::Reattach
         );
         assert_eq!(pid_checks, 2);
 
-        // Explicit device (neither PID nor default device tracked): never probes.
-        let mut untracked = CaptureLivenessMonitor::new(interval, start, None, None);
+        // Fallback mode awaiting PoE2 launch: re-attaches once PoE2 appears on wall-clock interval.
+        let mut awaiting = CaptureLivenessMonitor::new(
+            interval,
+            start,
+            None,
+            Some("endpoint-a".to_string()),
+            true,
+        );
+        assert_eq!(
+            awaiting.poll(
+                start + std::time::Duration::from_secs(2),
+                |_, _| unreachable!(),
+                || Some("endpoint-a".to_string()),
+                || None,
+            ),
+            LivenessAction::Continue
+        );
+        assert_eq!(
+            awaiting.poll(
+                start + std::time::Duration::from_secs(4),
+                |_, _| unreachable!(),
+                || Some("endpoint-a".to_string()),
+                || Some(7777),
+            ),
+            LivenessAction::Reattach
+        );
+
+        // Explicit device (neither PID, default device, nor pending process): never probes.
+        let mut untracked = CaptureLivenessMonitor::new(interval, start, None, None, false);
         assert_eq!(
             untracked.poll(
                 start + std::time::Duration::from_secs(10),
-                |_| unreachable!(),
+                |_, _| unreachable!(),
+                || unreachable!(),
                 || unreachable!(),
             ),
             LivenessAction::Continue
         );
 
         // Transient failure reading default device returns Continue rather than thrashing.
-        let mut dev_monitor =
-            CaptureLivenessMonitor::new(interval, start, None, Some("endpoint-a".to_string()));
+        let mut dev_monitor = CaptureLivenessMonitor::new(
+            interval,
+            start,
+            None,
+            Some("endpoint-a".to_string()),
+            false,
+        );
         assert_eq!(
             dev_monitor.poll(
                 start + std::time::Duration::from_secs(2),
-                |_| unreachable!(),
+                |_, _| unreachable!(),
                 || None,
+                || unreachable!(),
             ),
             LivenessAction::Continue
         );
@@ -1233,8 +1515,21 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_pid_liveness_detects_running_and_exited_process() {
-        assert!(windows_wasapi::is_pid_alive(std::process::id()));
+    fn windows_pid_liveness_detects_running_mismatched_and_exited_process() {
+        let my_pid = std::process::id();
+        let my_exe_name = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+
+        assert!(windows_wasapi::is_process_alive(my_pid, None));
+        if let Some(ref exe) = my_exe_name {
+            assert!(windows_wasapi::is_process_alive(my_pid, Some(exe)));
+        }
+        // Guard against PID reuse by another executable.
+        assert!(!windows_wasapi::is_process_alive(
+            my_pid,
+            Some("definitely-not-this-process.exe")
+        ));
 
         let child_pid = {
             let mut child = std::process::Command::new("cmd")
@@ -1248,9 +1543,11 @@ mod tests {
         };
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while windows_wasapi::is_pid_alive(child_pid) && std::time::Instant::now() < deadline {
+        while windows_wasapi::is_process_alive(child_pid, None)
+            && std::time::Instant::now() < deadline
+        {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        assert!(!windows_wasapi::is_pid_alive(child_pid));
+        assert!(!windows_wasapi::is_process_alive(child_pid, None));
     }
 }

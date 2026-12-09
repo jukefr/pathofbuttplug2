@@ -29,7 +29,7 @@ use crate::sounds::{decode_audio_to_mono_f32, embed_watermark, write_sound_pack}
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use serde_json::json;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -793,6 +793,10 @@ fn spawn_detector_supervisor(
     });
 }
 
+fn write_stdout_line(line: &str) {
+    let _ = writeln!(std::io::stdout().lock(), "{line}");
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_audio_pipeline(
     config: AppConfig,
@@ -829,7 +833,7 @@ fn spawn_audio_pipeline(
                         if trace && print_events && !tui::is_fullscreen_active()
                             && let Ok(line) = serde_json::to_string(&json!({ "type": "trace", "trace": tr }))
                         {
-                            println!("{line}");
+                            write_stdout_line(&line);
                         }
                     });
                     let _ = telemetry_tx.send(detector.telemetry());
@@ -856,7 +860,7 @@ fn spawn_audio_pipeline(
                                     "result": result,
                                 }))
                             {
-                                println!("{line}");
+                                write_stdout_line(&line);
                             }
                         });
                     }
@@ -905,7 +909,7 @@ fn spawn_log_pipeline(
                         "result": result,
                     }))
                 {
-                    println!("{line}");
+                    write_stdout_line(&line);
                 }
             });
         })
@@ -962,7 +966,7 @@ fn spawn_screen_pipeline(
                                         "result": result,
                                     }))
                                 {
-                                    println!("{line}");
+                                    write_stdout_line(&line);
                                 }
                             });
                         }
