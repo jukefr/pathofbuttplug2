@@ -537,7 +537,7 @@ mod windows_wasapi {
 
     fn find_process_pid(custom_query: Option<&str>) -> Option<(u32, String)> {
         let refreshes = RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing());
-        let system = System::new_with_specifics(refreshes);
+        let system = System::new_with_specifics(refreshes).ok()?;
 
         for proc_info in system.processes().values() {
             let name = proc_info.name().to_string_lossy();
@@ -670,7 +670,7 @@ mod windows_wasapi {
         }
 
         // Fall back to standard WASAPI render-device loopback (captures system output audio).
-        let mut audio_client = match maybe_client {
+        let audio_client = match maybe_client {
             Some(c) => c,
             None => {
                 let enumerator = DeviceEnumerator::new().context("Failed to create WASAPI DeviceEnumerator")?;
