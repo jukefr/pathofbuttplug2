@@ -24,7 +24,7 @@ description: Cuts, tags, publishes, and verifies a GitHub Release for poe2-buttp
 
 ## 2. Create an annotated release tag and publish
 
-`.github/workflows/release.yml` triggers on `v*` tag pushes. When the tag is an **annotated tag**, the `publish` job uses its annotation directly via `--notes-file`; lightweight tags fall back to `--generate-notes` (which omits direct pushes to `main`).
+`.github/workflows/release.yml` triggers on `v*` tag pushes. When the tag is a multi-line **annotated tag**, the `publish` job reads its message via `gh api` and publishes it with `--notes-file`; lightweight or single-line tags fall back to `--generate-notes` (which omits direct pushes to `main`).
 
 1. Write release notes (summarizing changes, Linux/Windows support, detection methods, and install commands) to a temporary file outside the git tree, then create an annotated tag with `--cleanup=verbatim` so Markdown `#` headings are preserved:
    ```bash

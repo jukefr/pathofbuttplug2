@@ -156,10 +156,6 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-          fetch-tags: true
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -175,11 +171,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           tag="${GITHUB_REF_NAME}"
-          tag_type="$(git for-each-ref --format='%(objecttype)' "refs/tags/${tag}")"
           notes_file=""
-          if [ "${tag_type}" = "tag" ]; then
-            git for-each-ref --format='%(contents)' "refs/tags/${tag}" > release-notes.md
-            if [ -s release-notes.md ]; then
+          tag_ref_json="$(gh api "repos/${GH_REPO}/git/ref/tags/${tag}" 2>/dev/null || true)"
+          tag_obj_type="$(printf '%s' "${tag_ref_json}" | jq -r '.object.type // empty')"
+          tag_obj_sha="$(printf '%s' "${tag_ref_json}" | jq -r '.object.sha // empty')"
+          if [ "${tag_obj_type}" = "tag" ] && [ -n "${tag_obj_sha}" ]; then
+            gh api "repos/${GH_REPO}/git/tags/${tag_obj_sha}" --jq '.message' > release-notes.md
+            if [ -s release-notes.md ] && [ "$(wc -l < release-notes.md)" -ge 2 ]; then
               notes_file="release-notes.md"
             fi
           fi
