@@ -1,0 +1,807 @@
+mod audio_capture;
+mod cli;
+mod config;
+mod dsp;
+mod filter;
+mod http;
+mod intiface;
+mod log_watcher;
+mod screen;
+mod service;
+mod sounds;
+mod theme;
+mod tui;
+mod updater;
+
+use crate::audio_capture::{AudioChunk, CaptureStatus, list_audio_sources, spawn_audio_capture};
+use crate::cli::{Cli, Command, DetectMode, print_completions};
+use crate::config::{AppConfig, SoundMode, load_config};
+use crate::dsp::{SignalTelemetry, TonePatternDetector};
+use crate::filter::{FilterMode, discover_poe2_filter_dirs, render_poe2_filter_snippet, write_filter_file};
+use crate::http::{HttpAppState, build_router};
+use crate::intiface::{HapticBridge, IntifaceBridge, spawn_reconnect_supervisor};
+use crate::log_watcher::{discover_client_log_paths, resolve_client_log_path, run_log_watcher};
+use crate::screen::{ScreenColorDetector, capture_screen_rgb24};
+use crate::service::{LootEvent, LootHapticsService};
+use crate::sounds::{decode_audio_to_mono_f32, embed_watermark, write_sound_pack};
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+use serde_json::json;
+use std::io::IsTerminal;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::{mpsc, watch};
+use tokio::time::{Duration, sleep};
+
+#[tokio::main]
+async fn main() {
+    if let Err(err) = run_main().await {
+        if !tui::is_fullscreen_active() {
+            eprintln!("error: {err:#}");
+        }
+        std::process::exit(1);
+    }
+}
+
+async fn run_main() -> Result<()> {
+    let cli = Cli::parse();
+
+    if cli.update {
+        return handle_update(false).await;
+    }
+
+    let config_path = cli.resolved_config_path();
+    let command = cli.command.unwrap_or(Command::Run {
+        headless: false,
+        no_http: false,
+        port: None,
+        audio_source: None,
+        log_path: None,
+        screen: false,
+    });
+
+    match command {
+        Command::Completions { shell } => {
+            print_completions(shell);
+            Ok(())
+        }
+        Command::Update { check } => handle_update(check).await,
+        Command::Devices => {
+            let audio_sources = list_audio_sources();
+            let client_logs = discover_client_log_paths();
+            let filter_dirs = discover_poe2_filter_dirs();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "platform": std::env::consts::OS,
+                    "audio_sources": audio_sources,
+                    "poe2_client_logs": client_logs,
+                    "poe2_filter_dirs": filter_dirs,
+                }))?
+            );
+            Ok(())
+        }
+        Command::Sounds {
+            out_dir,
+            mode,
+            sample_rate,
+            install_poe2,
+        } => {
+            let config = load_config(&config_path)?;
+            let sound_mode: SoundMode = mode.into();
+            let (manifest, files) = write_sound_pack(&config, &out_dir, sample_rate, sound_mode)?;
+            let mut installed_dirs = Vec::new();
+            if install_poe2 {
+                for dir in discover_poe2_filter_dirs() {
+                    let target = dir.join("pob2");
+                    write_sound_pack(&config, &target, sample_rate, sound_mode)?;
+                    installed_dirs.push(target);
+                }
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "outDir": out_dir,
+                    "installedPoe2Dirs": installed_dirs,
+                    "manifest": manifest,
+                    "files": files,
+                }))?
+            );
+            Ok(())
+        }
+        Command::Embed {
+            input,
+            tier,
+            output,
+            mode,
+            amplitude,
+        } => {
+            let config = load_config(&config_path)?;
+            let sound_mode: SoundMode = mode.into();
+            let bytes = embed_watermark(&config, &input, &tier, sound_mode, &output, amplitude)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "input": input,
+                    "output": output,
+                    "tier": tier,
+                    "mode": sound_mode.as_str(),
+                    "bytes": bytes,
+                }))?
+            );
+            Ok(())
+        }
+        Command::Filter {
+            out,
+            mode,
+            sound_subdir,
+            install_poe2,
+        } => {
+            let config = load_config(&config_path)?;
+            let filter_mode: FilterMode = mode.into();
+            if install_poe2 {
+                let dirs = discover_poe2_filter_dirs();
+                if dirs.is_empty() {
+                    bail!(
+                        "Could not auto-detect Path of Exile 2 filter directory. Pass `--out <path>` instead."
+                    );
+                }
+                let mut written = Vec::new();
+                for dir in dirs {
+                    let target = dir.join("PathOfButtplug2.filter");
+                    write_filter_file(&config, &target, filter_mode, sound_subdir.as_deref())?;
+                    written.push(target);
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "written": written,
+                    }))?
+                );
+            } else if let Some(path) = out {
+                write_filter_file(&config, &path, filter_mode, sound_subdir.as_deref())?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": path,
+                    }))?
+                );
+            } else {
+                print!(
+                    "{}",
+                    render_poe2_filter_snippet(&config, filter_mode, sound_subdir.as_deref())
+                );
+            }
+            Ok(())
+        }
+        Command::TestAudio {
+            file,
+            noise_amplitude,
+            trace,
+        } => {
+            let config = load_config(&config_path)?;
+            let (sample_rate, mut samples) = decode_audio_to_mono_f32(&file)?;
+
+            if noise_amplitude > 0.0 {
+                let mut seed = 0x5EED_CAFE_1234_5678_u64;
+                for sample in &mut samples {
+                    seed ^= seed >> 12;
+                    seed ^= seed << 25;
+                    seed ^= seed >> 27;
+                    let val = seed.wrapping_mul(0x2545F4914F6CDD1D);
+                    let unit = ((val >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+                    *sample = (*sample + unit * noise_amplitude).clamp(-1.0, 1.0);
+                }
+            }
+            // Append tiny trailing silence so final overlapping frames flush completely.
+            samples.extend(std::iter::repeat_n(0.0_f32, 2048));
+
+            let mut detector = TonePatternDetector::from_config(&config, sample_rate);
+            let mut traces = Vec::new();
+            let matches = detector.push_with_trace(&samples, |t| {
+                if trace {
+                    traces.push(t);
+                }
+            });
+
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "file": file,
+                    "sampleRate": sample_rate,
+                    "durationMs": (samples.len() as u64 * 1000) / (sample_rate.max(1) as u64),
+                    "noiseAmplitude": noise_amplitude,
+                    "activeBands": detector.active_bands(),
+                    "matches": matches,
+                    "traceCount": traces.len(),
+                }))?
+            );
+            if trace {
+                for t in traces {
+                    println!("{}", serde_json::to_string(&t)?);
+                }
+            }
+            Ok(())
+        }
+        Command::Config { toml: as_toml } => {
+            let config = load_config(&config_path)?;
+            if as_toml {
+                print!("{}", toml::to_string_pretty(&config)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&config)?);
+            }
+            Ok(())
+        }
+        Command::Status => {
+            let config = load_config(&config_path)?;
+            let bridge = IntifaceBridge::new(config.intiface_url.clone(), config.device_name.clone());
+            let service = LootHapticsService::new(Arc::new(IntifaceBridge::new(
+                config.intiface_url.clone(),
+                config.device_name.clone(),
+            )), config.clone());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "configPath": config_path,
+                    "config": config,
+                    "bridge": bridge.status().await,
+                    "service": service.state().await,
+                }))?
+            );
+            Ok(())
+        }
+        Command::Emit {
+            tier,
+            label,
+            source,
+            positional,
+        } => {
+            let chosen = tier.or(positional).unwrap_or_default();
+            if chosen.trim().is_empty() {
+                bail!("Missing tier. Use `--tier <name>` or pass a tier name.");
+            }
+            let config = load_config(&config_path)?;
+            let bridge: Arc<dyn HapticBridge> = Arc::new(IntifaceBridge::new(
+                config.intiface_url.clone(),
+                config.device_name.clone(),
+            ));
+            let service = LootHapticsService::new(bridge.clone(), config);
+            let result = service
+                .trigger(LootEvent {
+                    tier: chosen,
+                    label,
+                    source: source.or_else(|| Some("cli".into())),
+                    confidence: None,
+                })
+                .await;
+            let _ = bridge.disconnect().await;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            if !result.accepted {
+                std::process::exit(2);
+            }
+            Ok(())
+        }
+        Command::Serve { port } => {
+            let mut config = load_config(&config_path)?;
+            if let Some(p) = port {
+                config.http_port = p;
+            }
+            let listen_port = config.http_port;
+            let bridge: Arc<dyn HapticBridge> = Arc::new(IntifaceBridge::new(
+                config.intiface_url.clone(),
+                config.device_name.clone(),
+            ));
+            let service = Arc::new(LootHapticsService::new(bridge.clone(), config.clone()));
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+            let _reconnect = spawn_reconnect_supervisor(bridge.clone(), shutdown_rx.clone());
+
+            let router = build_router(HttpAppState {
+                config_path: config_path.clone(),
+                bridge: bridge.clone(),
+                service: service.clone(),
+            });
+            let addr = SocketAddr::from(([127, 0, 0, 1], listen_port));
+            let listener = tokio::net::TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("Failed to bind HTTP server on {addr}"))?;
+            println!("poe2-buttplug listening on http://{addr}");
+            println!("Intiface: {}", config.intiface_url);
+
+            axum::serve(listener, router)
+                .with_graceful_shutdown(wait_for_ctrl_c(shutdown_tx))
+                .await?;
+
+            let _ = service.emergency_stop().await;
+            let _ = bridge.disconnect().await;
+            Ok(())
+        }
+        Command::Detect {
+            mode,
+            audio_source,
+            log_path,
+            trace,
+            dry_run,
+        } => {
+            let mut config = load_config(&config_path)?;
+            if let Some(src) = audio_source {
+                config.audio.source = src;
+            }
+            if let Some(lp) = log_path {
+                config.log_watcher.client_log_path = Some(lp);
+                config.log_watcher.enabled = true;
+            }
+            run_detect_headless(config, mode, trace, dry_run).await
+        }
+        Command::Run {
+            headless,
+            no_http,
+            port,
+            audio_source,
+            log_path,
+            screen,
+        } => {
+            let mut config = load_config(&config_path)?;
+            if let Some(src) = audio_source {
+                config.audio.source = src;
+            }
+            if let Some(lp) = log_path {
+                config.log_watcher.client_log_path = Some(lp);
+                config.log_watcher.enabled = true;
+            }
+            if screen {
+                config.screen.enabled = true;
+            }
+            let listen_port = if no_http {
+                None
+            } else {
+                if let Some(p) = port {
+                    config.http_port = p;
+                }
+                Some(config.http_port)
+            };
+            let use_tui = !headless && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            run_unified(config_path, config, listen_port, use_tui).await
+        }
+    }
+}
+
+async fn handle_update(check_only: bool) -> Result<()> {
+    let Some(info) = updater::check_for_update().await? else {
+        println!(
+            "poe2-buttplug v{} is already up to date.",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    };
+    println!(
+        "Update available: v{} -> {} ({})",
+        info.current_version, info.latest_tag, info.asset_name
+    );
+    if check_only {
+        return Ok(());
+    }
+    let installed_path = updater::install_update(&info).await?;
+    println!(
+        "Updated {} to {} (SHA-256 verified).",
+        installed_path.display(),
+        info.latest_tag
+    );
+    Ok(())
+}
+
+async fn run_detect_headless(
+    config: AppConfig,
+    mode: DetectMode,
+    trace: bool,
+    dry_run: bool,
+) -> Result<()> {
+    let bridge: Arc<dyn HapticBridge> = Arc::new(IntifaceBridge::new(
+        config.intiface_url.clone(),
+        config.device_name.clone(),
+    ));
+    let service = Arc::new(LootHapticsService::new(bridge.clone(), config.clone()));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    if !dry_run {
+        let _reconnect = spawn_reconnect_supervisor(bridge.clone(), shutdown_rx.clone());
+    }
+
+    let enable_audio = matches!(mode, DetectMode::Audio | DetectMode::All);
+    let enable_log = matches!(mode, DetectMode::Log | DetectMode::All);
+    let enable_screen = matches!(mode, DetectMode::Screen | DetectMode::All);
+
+    let (capture_status_tx, _capture_status_rx) = watch::channel(CaptureStatus {
+        active: false,
+        backend: "disabled".into(),
+        source: config.audio.source.clone(),
+        sample_rate: config.audio.sample_rate,
+        last_error: None,
+    });
+    let (telemetry_tx, _telemetry_rx) = watch::channel(SignalTelemetry::default());
+
+    if enable_audio {
+        spawn_audio_pipeline(
+            config.clone(),
+            service.clone(),
+            capture_status_tx,
+            telemetry_tx,
+            shutdown_rx.clone(),
+            trace,
+            dry_run,
+            true,
+        );
+    }
+
+    let resolved_log = if enable_log {
+        let p = resolve_client_log_path(&config.log_watcher);
+        if let Some(log_path) = p.clone() {
+            spawn_log_pipeline(
+                log_path,
+                config.log_watcher.clone(),
+                service.clone(),
+                shutdown_rx.clone(),
+                dry_run,
+                true,
+            );
+        }
+        p
+    } else {
+        None
+    };
+
+    if enable_screen {
+        spawn_screen_pipeline(
+            config.clone(),
+            service.clone(),
+            shutdown_rx.clone(),
+            dry_run,
+            true,
+        );
+    }
+
+    println!(
+        "{}",
+        serde_json::to_string(&json!({
+            "ok": true,
+            "mode": format!("{mode:?}").to_lowercase(),
+            "audioSource": config.audio.source,
+            "logPath": resolved_log,
+            "screenEnabled": enable_screen,
+            "dryRun": dry_run,
+            "trace": trace,
+        }))?
+    );
+
+    wait_for_ctrl_c(shutdown_tx).await;
+    if !dry_run {
+        let _ = service.emergency_stop().await;
+        let _ = bridge.disconnect().await;
+    }
+    Ok(())
+}
+
+async fn run_unified(
+    config_path: PathBuf,
+    config: AppConfig,
+    http_port: Option<u16>,
+    use_tui: bool,
+) -> Result<()> {
+    let bridge: Arc<dyn HapticBridge> = Arc::new(IntifaceBridge::new(
+        config.intiface_url.clone(),
+        config.device_name.clone(),
+    ));
+    let service = Arc::new(LootHapticsService::new(bridge.clone(), config.clone()));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let _reconnect = spawn_reconnect_supervisor(bridge.clone(), shutdown_rx.clone());
+
+    let (capture_status_tx, capture_status_rx) = watch::channel(CaptureStatus {
+        active: false,
+        backend: "starting".into(),
+        source: config.audio.source.clone(),
+        sample_rate: config.audio.sample_rate,
+        last_error: None,
+    });
+    let (telemetry_tx, telemetry_rx) = watch::channel(SignalTelemetry::default());
+
+    spawn_audio_pipeline(
+        config.clone(),
+        service.clone(),
+        capture_status_tx,
+        telemetry_tx,
+        shutdown_rx.clone(),
+        false,
+        false,
+        !use_tui,
+    );
+
+    let resolved_log = if config.log_watcher.enabled {
+        let p = resolve_client_log_path(&config.log_watcher);
+        if let Some(log_path) = p.clone() {
+            spawn_log_pipeline(
+                log_path,
+                config.log_watcher.clone(),
+                service.clone(),
+                shutdown_rx.clone(),
+                false,
+                !use_tui,
+            );
+        }
+        p
+    } else {
+        None
+    };
+
+    if config.screen.enabled {
+        spawn_screen_pipeline(
+            config.clone(),
+            service.clone(),
+            shutdown_rx.clone(),
+            false,
+            !use_tui,
+        );
+    }
+
+    // Optional local HTTP server alongside detectors.
+    let mut active_http_port = None;
+    if let Some(port) = http_port {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
+            active_http_port = Some(port);
+            let router = build_router(HttpAppState {
+                config_path: config_path.clone(),
+                bridge: bridge.clone(),
+                service: service.clone(),
+            });
+            let mut http_stop = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        let _ = http_stop.changed().await;
+                    })
+                    .await;
+            });
+        }
+    }
+
+    if use_tui {
+        let log_display = resolved_log.map(|p| p.display().to_string());
+        tui::run_fullscreen_tui(
+            config_path,
+            config,
+            bridge,
+            service,
+            capture_status_rx,
+            telemetry_rx,
+            log_display,
+            active_http_port,
+            shutdown_tx,
+        )
+        .await
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "ok": true,
+                "mode": "unified-headless",
+                "httpPort": active_http_port,
+                "audioSource": config.audio.source,
+                "logPath": resolved_log,
+                "screenEnabled": config.screen.enabled,
+            }))?
+        );
+        wait_for_ctrl_c(shutdown_tx).await;
+        let _ = service.emergency_stop().await;
+        let _ = bridge.disconnect().await;
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_audio_pipeline(
+    config: AppConfig,
+    service: Arc<LootHapticsService>,
+    capture_status_tx: watch::Sender<CaptureStatus>,
+    telemetry_tx: watch::Sender<SignalTelemetry>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    trace: bool,
+    dry_run: bool,
+    print_events: bool,
+) {
+    let (audio_tx, mut audio_rx) = mpsc::channel::<AudioChunk>(64);
+    let _cap = spawn_audio_capture(
+        config.audio.source.clone(),
+        config.audio.sample_rate,
+        audio_tx,
+        capture_status_tx,
+        shutdown_rx.clone(),
+    );
+
+    tokio::spawn(async move {
+        let mut detector = TonePatternDetector::from_config(&config, config.audio.sample_rate);
+        let mut active_sr = config.audio.sample_rate;
+
+        loop {
+            tokio::select! {
+                Some(chunk) = audio_rx.recv() => {
+                    if chunk.sample_rate != active_sr && chunk.sample_rate >= 8_000 {
+                        let latest_cfg = service.config().await;
+                        detector = TonePatternDetector::from_config(&latest_cfg, chunk.sample_rate);
+                        active_sr = chunk.sample_rate;
+                    }
+                    let matches = detector.push_with_trace(&chunk.samples, |tr| {
+                        if trace && print_events && !tui::is_fullscreen_active()
+                            && let Ok(line) = serde_json::to_string(&json!({ "type": "trace", "trace": tr }))
+                        {
+                            println!("{line}");
+                        }
+                    });
+                    let _ = telemetry_tx.send(detector.telemetry());
+
+                    for m in matches {
+                        let svc = service.clone();
+                        tokio::spawn(async move {
+                            let result = if dry_run {
+                                None
+                            } else {
+                                Some(
+                                    svc.trigger(LootEvent {
+                                        tier: m.tier.clone(),
+                                        label: Some(format!("{} ({})", m.label, m.band.as_str())),
+                                        source: Some("audio".into()),
+                                        confidence: Some(m.avg_snr),
+                                    })
+                                    .await,
+                                )
+                            };
+                            if print_events && !tui::is_fullscreen_active()
+                                && let Ok(line) = serde_json::to_string(&json!({
+                                    "match": m,
+                                    "result": result,
+                                }))
+                            {
+                                println!("{line}");
+                            }
+                        });
+                    }
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn spawn_log_pipeline(
+    log_path: PathBuf,
+    log_cfg: crate::config::LogWatcherConfig,
+    service: Arc<LootHapticsService>,
+    shutdown_rx: watch::Receiver<bool>,
+    dry_run: bool,
+    print_events: bool,
+) {
+    tokio::spawn(async move {
+        let svc_outer = service.clone();
+        run_log_watcher(log_path, log_cfg, shutdown_rx, move |ev| {
+            let svc = svc_outer.clone();
+            tokio::spawn(async move {
+                let tier = ev.kind.tier_name().to_string();
+                let result = if dry_run {
+                    None
+                } else {
+                    Some(
+                        svc.trigger(LootEvent {
+                            tier,
+                            label: Some(ev.label.clone()),
+                            source: Some("log".into()),
+                            confidence: None,
+                        })
+                        .await,
+                    )
+                };
+                if print_events && !tui::is_fullscreen_active()
+                    && let Ok(line) = serde_json::to_string(&json!({
+                        "logEvent": ev,
+                        "result": result,
+                    }))
+                {
+                    println!("{line}");
+                }
+            });
+        })
+        .await;
+    });
+}
+
+fn spawn_screen_pipeline(
+    config: AppConfig,
+    service: Arc<LootHapticsService>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    dry_run: bool,
+    print_events: bool,
+) {
+    tokio::spawn(async move {
+        let mut detector = ScreenColorDetector::from_config(&config);
+        let interval_ms = config.screen.interval_ms.clamp(100, 5_000);
+
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            if detector.rule_count() > 0 {
+                let capture = tokio::task::spawn_blocking(capture_screen_rgb24).await;
+                if let Ok(Ok((w, h, rgb))) = capture {
+                    let matches = detector.inspect_rgb24(w, h, &rgb);
+                    for m in matches {
+                        let svc = service.clone();
+                        tokio::spawn(async move {
+                            let result = if dry_run {
+                                None
+                            } else {
+                                Some(
+                                    svc.trigger(LootEvent {
+                                        tier: m.tier.clone(),
+                                        label: Some(format!("{} (on-screen)", m.label)),
+                                        source: Some("screen".into()),
+                                        confidence: None,
+                                    })
+                                    .await,
+                                )
+                            };
+                            if print_events && !tui::is_fullscreen_active()
+                                && let Ok(line) = serde_json::to_string(&json!({
+                                    "screenMatch": m,
+                                    "result": result,
+                                }))
+                            {
+                                println!("{line}");
+                            }
+                        });
+                    }
+                }
+            }
+
+            tokio::select! {
+                _ = sleep(Duration::from_millis(interval_ms)) => {}
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn wait_for_ctrl_c(shutdown_tx: watch::Sender<bool>) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    let _ = shutdown_tx.send(true);
+}
