@@ -417,8 +417,11 @@ mod tests {
         let hash = "a".repeat(64);
         let text = format!("{hash}  poe2-buttplug-v0.2.0-x86_64-unknown-linux-musl.tar.gz\n");
         assert_eq!(
-            parse_checksum_for(&text, "poe2-buttplug-v0.2.0-x86_64-unknown-linux-musl.tar.gz")
-                .as_deref(),
+            parse_checksum_for(
+                &text,
+                "poe2-buttplug-v0.2.0-x86_64-unknown-linux-musl.tar.gz"
+            )
+            .as_deref(),
             Some(hash.as_str())
         );
         assert!(parse_checksum_for(&text, "other.tar.gz").is_none());
@@ -489,7 +492,8 @@ mod tests {
             let mut zw = zip::ZipWriter::new(&mut cursor);
             let opts = zip::write::SimpleFileOptions::default();
             zw.add_directory("poe2-buttplug/", opts).unwrap();
-            zw.start_file("poe2-buttplug/poe2-buttplug.exe", opts).unwrap();
+            zw.start_file("poe2-buttplug/poe2-buttplug.exe", opts)
+                .unwrap();
             zw.write_all(b"MZfake-pe-binary").unwrap();
             zw.finish().unwrap();
         }

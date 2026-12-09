@@ -133,7 +133,10 @@ impl ConfigField {
     }
 
     fn is_text(self) -> bool {
-        matches!(self, Self::IntifaceUrl | Self::DeviceName | Self::AudioSource)
+        matches!(
+            self,
+            Self::IntifaceUrl | Self::DeviceName | Self::AudioSource
+        )
     }
 }
 
@@ -206,8 +209,14 @@ impl TuiState {
             ConfigField::AudioSource => self.config.audio.source.clone(),
             ConfigField::AudioMode => self.config.audio.mode.as_str().to_string(),
             ConfigField::DualBand => bool_label(self.config.audio.dual_band).into(),
-            ConfigField::MaxIntensity => format!("{}%", (self.config.safety.max_intensity * 100.0).round() as u32),
-            ConfigField::IntensityScale => format!("{}%", (self.config.safety.intensity_scale * 100.0).round() as u32),
+            ConfigField::MaxIntensity => format!(
+                "{}%",
+                (self.config.safety.max_intensity * 100.0).round() as u32
+            ),
+            ConfigField::IntensityScale => format!(
+                "{}%",
+                (self.config.safety.intensity_scale * 100.0).round() as u32
+            ),
             ConfigField::LogWatcher => bool_label(self.config.log_watcher.enabled).into(),
             ConfigField::ScreenDetector => bool_label(self.config.screen.enabled).into(),
         }
@@ -335,10 +344,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: The
             Style::default().fg(theme.ok).add_modifier(Modifier::BOLD),
         )
     } else {
-        Span::styled(
-            "○ Intiface disconnected",
-            Style::default().fg(theme.warn),
-        )
+        Span::styled("○ Intiface disconnected", Style::default().fg(theme.warn))
     };
 
     let mut top_spans = vec![
@@ -356,9 +362,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: The
         top_spans.push(Span::styled("  ", Style::default()));
         top_spans.push(Span::styled(
             format!("↑ {} · Ctrl+U", upd.latest_tag),
-            Style::default()
-                .fg(theme.warn)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
         ));
     }
 
@@ -421,9 +425,7 @@ fn render_telemetry_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState, the
     let active_pill = match &state.service_state.active_tier {
         Some(tier) => Span::styled(
             format!("  ▶ VIBRATING: {tier}"),
-            Style::default()
-                .fg(theme.ok)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.ok).add_modifier(Modifier::BOLD),
         ),
         None => Span::styled(
             format!(
@@ -450,14 +452,20 @@ fn render_telemetry_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState, the
         ))
     } else if let Some(err) = &state.capture_status.last_error {
         Line::from(Span::styled(
-            format!(" audio note: {}", truncate_end(err, area.width.saturating_sub(14) as usize)),
+            format!(
+                " audio note: {}",
+                truncate_end(err, area.width.saturating_sub(14) as usize)
+            ),
             Style::default().fg(theme.warn),
         ))
     } else if state.config.screen.enabled
         && let Some(err) = &state.screen_error
     {
         Line::from(Span::styled(
-            format!(" screen note: {}", truncate_end(err, area.width.saturating_sub(15) as usize)),
+            format!(
+                " screen note: {}",
+                truncate_end(err, area.width.saturating_sub(15) as usize)
+            ),
             Style::default().fg(theme.warn),
         ))
     } else {
@@ -550,9 +558,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: The
     };
 
     let hints = if area.width >= 88 {
-        format!(
-            " Ctrl+, / F2 Settings · 1-6 Test · Space Stop · r Reconnect · q Quit{scroll_tag}"
-        )
+        format!(" Ctrl+, / F2 Settings · 1-6 Test · Space Stop · r Reconnect · q Quit{scroll_tag}")
     } else {
         format!(" F2 Cfg · 1-6 Test · Spc Stop · q Quit{scroll_tag}")
     };
@@ -622,7 +628,10 @@ fn render_config_modal(frame: &mut Frame<'_>, area: Rect, state: &TuiState, them
     } else {
         " ↑/↓ move · ←/→ cycle · Enter edit · s save · Esc"
     };
-    lines.push(Line::from(Span::styled(help, Style::default().fg(theme.muted))));
+    lines.push(Line::from(Span::styled(
+        help,
+        Style::default().fg(theme.muted),
+    )));
 
     frame.render_widget(Paragraph::new(lines), inner);
 }
@@ -651,14 +660,12 @@ fn render_update_modal(frame: &mut Frame<'_>, area: Rect, state: &TuiState, them
     frame.render_widget(block, modal_rect);
 
     let mut lines = Vec::new();
-    lines.push(Line::from(vec![
-        Span::styled(
-            format!(" v{} -> {}", upd.current_version, upd.latest_tag),
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]));
+    lines.push(Line::from(vec![Span::styled(
+        format!(" v{} -> {}", upd.current_version, upd.latest_tag),
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+    )]));
     lines.push(Line::from(""));
     for b in bullets {
         lines.push(Line::from(Span::styled(
@@ -935,7 +942,10 @@ async fn handle_key(
                 }
                 KeyCode::Char('s') => {
                     let mut to_save = state.config.clone();
-                    if let Err(err) = to_save.normalize().and_then(|_| save_config(&to_save, config_path)) {
+                    if let Err(err) = to_save
+                        .normalize()
+                        .and_then(|_| save_config(&to_save, config_path))
+                    {
                         state.status_notice = Some(format!("Failed to save config: {err}"));
                     } else {
                         state.config = to_save.clone();

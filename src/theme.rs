@@ -196,7 +196,11 @@ mod tests {
                 ("ok/bg", theme.ok, theme.bg),
                 ("warn/bg", theme.warn, theme.bg),
                 ("err/bg", theme.err, theme.bg),
-                ("selected_fg/selected_bg", theme.selected_fg, theme.selected_bg),
+                (
+                    "selected_fg/selected_bg",
+                    theme.selected_fg,
+                    theme.selected_bg,
+                ),
                 (
                     "selected_accent/selected_bg",
                     theme.selected_accent,

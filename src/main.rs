@@ -17,7 +17,9 @@ use crate::audio_capture::{AudioChunk, CaptureStatus, list_audio_sources, spawn_
 use crate::cli::{Cli, Command, DetectMode, print_completions};
 use crate::config::{AppConfig, SoundMode, load_config};
 use crate::dsp::{SignalTelemetry, TonePatternDetector};
-use crate::filter::{FilterMode, discover_poe2_filter_dirs, render_poe2_filter_snippet, write_filter_file};
+use crate::filter::{
+    FilterMode, discover_poe2_filter_dirs, render_poe2_filter_snippet, write_filter_file,
+};
 use crate::http::{HttpAppState, build_router};
 use crate::intiface::{HapticBridge, IntifaceBridge, spawn_reconnect_supervisor};
 use crate::log_watcher::{discover_client_log_paths, resolve_client_log_path, run_log_watcher};
@@ -401,7 +403,8 @@ async fn run_main() -> Result<()> {
                 }
                 Some(config.http_port)
             };
-            let use_tui = !headless && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            let use_tui =
+                !headless && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
             run_unified(config_path, config, listen_port, use_tui).await
         }
     }
@@ -592,7 +595,9 @@ async fn run_unified(
                 });
             }
             Err(err) => {
-                http_bind_error = Some(format!("HTTP server disabled (could not bind {addr}: {err})"));
+                http_bind_error = Some(format!(
+                    "HTTP server disabled (could not bind {addr}: {err})"
+                ));
             }
         }
     }
@@ -893,7 +898,8 @@ fn spawn_log_pipeline(
                         .await,
                     )
                 };
-                if print_events && !tui::is_fullscreen_active()
+                if print_events
+                    && !tui::is_fullscreen_active()
                     && let Ok(line) = serde_json::to_string(&json!({
                         "logEvent": ev,
                         "result": result,
@@ -949,7 +955,8 @@ fn spawn_screen_pipeline(
                                         .await,
                                     )
                                 };
-                                if print_events && !tui::is_fullscreen_active()
+                                if print_events
+                                    && !tui::is_fullscreen_active()
                                     && let Ok(line) = serde_json::to_string(&json!({
                                         "screenMatch": m,
                                         "result": result,
@@ -965,7 +972,8 @@ fn spawn_screen_pipeline(
                         if last_reported_err.as_deref() != Some(msg.as_str()) {
                             last_reported_err = Some(msg.clone());
                             let _ = screen_err_tx.send(Some(msg.clone()));
-                            if print_events && !tui::is_fullscreen_active()
+                            if print_events
+                                && !tui::is_fullscreen_active()
                                 && let Ok(line) = serde_json::to_string(&json!({
                                     "type": "screenError",
                                     "error": msg,

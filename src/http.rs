@@ -220,7 +220,10 @@ mod tests {
     #[tokio::test]
     async fn accepts_events_and_serves_status_and_stop() {
         let bridge = Arc::new(StubBridge::new());
-        let service = Arc::new(LootHapticsService::new(bridge.clone(), AppConfig::default()));
+        let service = Arc::new(LootHapticsService::new(
+            bridge.clone(),
+            AppConfig::default(),
+        ));
         let app = build_router(HttpAppState {
             config_path: PathBuf::from("/tmp/config.toml"),
             bridge: bridge.clone(),

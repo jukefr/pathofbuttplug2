@@ -61,7 +61,9 @@ pub fn discover_client_log_paths() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
         for root in [
-            PathBuf::from(r"C:\Program Files (x86)\Grinding Gear Games\Path of Exile 2\logs\Client.txt"),
+            PathBuf::from(
+                r"C:\Program Files (x86)\Grinding Gear Games\Path of Exile 2\logs\Client.txt",
+            ),
             PathBuf::from(r"C:\Program Files\Grinding Gear Games\Path of Exile 2\logs\Client.txt"),
             PathBuf::from(r"C:\Program Files\Epic Games\PathOfExile2\logs\Client.txt"),
         ] {
@@ -165,7 +167,11 @@ pub fn parse_client_log_line(line: &str) -> Option<ParsedLogEvent> {
     if let Some((who, lvl_part)) = body.split_once(" is now level ") {
         let who = who.trim();
         let lvl = lvl_part.trim().trim_end_matches('.');
-        if !who.is_empty() && !who.contains(':') && lvl.chars().all(|c| c.is_ascii_digit()) && !lvl.is_empty() {
+        if !who.is_empty()
+            && !who.contains(':')
+            && lvl.chars().all(|c| c.is_ascii_digit())
+            && !lvl.is_empty()
+        {
             return Some(ParsedLogEvent {
                 kind: LogEventKind::LevelUp,
                 label: format!("{who} reached level {lvl}"),

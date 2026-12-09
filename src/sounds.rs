@@ -95,11 +95,7 @@ pub fn build_presets(config: &AppConfig, mode: SoundMode) -> Vec<SoundPreset> {
             filename: tier_filename(tier),
             label: profile.label.clone(),
             mode,
-            tones: sig
-                .tones
-                .iter()
-                .map(|s| s.frequencies_hz.clone())
-                .collect(),
+            tones: sig.tones.iter().map(|s| s.frequencies_hz.clone()).collect(),
             tone_ms,
             pause_ms,
             amplitude,
@@ -196,8 +192,12 @@ pub fn write_sound_pack(
     sample_rate: u32,
     mode: SoundMode,
 ) -> Result<(SoundPackManifest, Vec<SoundFileInfo>)> {
-    fs::create_dir_all(out_dir)
-        .with_context(|| format!("Failed to create sound pack directory {}", out_dir.display()))?;
+    fs::create_dir_all(out_dir).with_context(|| {
+        format!(
+            "Failed to create sound pack directory {}",
+            out_dir.display()
+        )
+    })?;
 
     let presets = build_presets(config, mode);
     let mut files = Vec::with_capacity(presets.len());
@@ -246,8 +246,8 @@ pub fn write_sound_pack(
 
 /// Decode any WAV, MP3, or OGG audio file into mono f32 samples plus its native sample rate.
 pub fn decode_audio_to_mono_f32(path: &Path) -> Result<(u32, Vec<f32>)> {
-    let file =
-        File::open(path).with_context(|| format!("Failed to open audio file {}", path.display()))?;
+    let file = File::open(path)
+        .with_context(|| format!("Failed to open audio file {}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
     let mut hint = Hint::new();
@@ -366,7 +366,12 @@ pub fn embed_watermark(
             .or_else(|| default_audible_signature(&tier_key)),
         SoundMode::Legacy => legacy_signature(&tier_key),
     }
-    .with_context(|| format!("Tier {tier_key} has no audio signature for mode {}", mode.as_str()))?;
+    .with_context(|| {
+        format!(
+            "Tier {tier_key} has no audio signature for mode {}",
+            mode.as_str()
+        )
+    })?;
 
     let target_sr = 48_000_u32;
     let (src_sr, raw_mono) = decode_audio_to_mono_f32(input_path)?;

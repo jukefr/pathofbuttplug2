@@ -55,7 +55,12 @@ impl From<CliFilterMode> for FilterMode {
 )]
 pub struct Cli {
     /// Path to config file (TOML, or legacy JSON for automatic migration)
-    #[arg(short = 'c', long = "config", global = true, env = "POE2_BUTTPLUG_CONFIG")]
+    #[arg(
+        short = 'c',
+        long = "config",
+        global = true,
+        env = "POE2_BUTTPLUG_CONFIG"
+    )]
     pub config: Option<PathBuf>,
 
     /// Check GitHub Releases and update the binary in-place
@@ -278,7 +283,10 @@ mod tests {
             "jackpot",
         ])
         .unwrap();
-        assert_eq!(cli.resolved_config_path(), PathBuf::from("/tmp/config.toml"));
+        assert_eq!(
+            cli.resolved_config_path(),
+            PathBuf::from("/tmp/config.toml")
+        );
         match cli.command.unwrap() {
             Command::Emit {
                 tier,

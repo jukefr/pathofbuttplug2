@@ -69,7 +69,11 @@ impl ScreenColorDetector {
 
         for compiled in &self.rules {
             let count = count_loot_boxes(w, h, rgb, &compiled.rule);
-            let prev = self.previous_counts.get(&compiled.tier).copied().unwrap_or(0);
+            let prev = self
+                .previous_counts
+                .get(&compiled.tier)
+                .copied()
+                .unwrap_or(0);
             if count > prev {
                 self.previous_counts.insert(compiled.tier.clone(), count);
                 self.drop_streaks.insert(compiled.tier.clone(), 0);
@@ -230,7 +234,9 @@ pub fn capture_screen_rgb24() -> Result<(u32, u32, Vec<u8>)> {
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        bail!("Screen capture is currently supported on Linux (Wayland grim / X11 import) and Windows (GDI).");
+        bail!(
+            "Screen capture is currently supported on Linux (Wayland grim / X11 import) and Windows (GDI)."
+        );
     }
 }
 
@@ -368,7 +374,9 @@ fn capture_windows_gdi_rgb24() -> Result<(u32, u32, Vec<u8>)> {
         }
 
         let old_obj = SelectObject(mem_dc, bitmap.cast());
-        let blt_ok = BitBlt(mem_dc, 0, 0, width, height, screen_dc, origin_x, origin_y, SRCCOPY);
+        let blt_ok = BitBlt(
+            mem_dc, 0, 0, width, height, screen_dc, origin_x, origin_y, SRCCOPY,
+        );
 
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -408,7 +416,9 @@ fn capture_windows_gdi_rgb24() -> Result<(u32, u32, Vec<u8>)> {
         ReleaseDC(std::ptr::null_mut(), screen_dc);
 
         if blt_ok == 0 || lines == 0 {
-            bail!("Windows GDI screen capture failed (BitBlt/GetDIBits). Ensure PoE2 runs in Borderless Windowed mode.");
+            bail!(
+                "Windows GDI screen capture failed (BitBlt/GetDIBits). Ensure PoE2 runs in Borderless Windowed mode."
+            );
         }
 
         let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
@@ -442,7 +452,8 @@ pub fn parse_ppm_p6(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
             i += 1;
         }
         if start < i {
-            tokens.push(std::str::from_utf8(&data[start..i]).context("Invalid UTF-8 in PPM header")?);
+            tokens
+                .push(std::str::from_utf8(&data[start..i]).context("Invalid UTF-8 in PPM header")?);
         }
     }
 
@@ -507,7 +518,11 @@ mod tests {
         let mut frame = vec![20u8; w * h * 3];
 
         // Frame 1: no loot on ground.
-        assert!(detector.inspect_rgb24(w as u32, h as u32, &frame).is_empty());
+        assert!(
+            detector
+                .inspect_rgb24(w as u32, h as u32, &frame)
+                .is_empty()
+        );
 
         // Frame 2: Divine Orb drops (1 jackpot label box).
         draw_box(
@@ -573,23 +588,43 @@ mod tests {
         }
 
         // Frame 1: tall-font box detected cleanly via y+2 padding row.
-        assert_eq!(detector.inspect_rgb24(w as u32, h as u32, &with_box).len(), 1);
+        assert_eq!(
+            detector.inspect_rgb24(w as u32, h as u32, &with_box).len(),
+            1
+        );
 
         // Frame 2: monster spell occludes box for 1 single frame -> count drops to 0.
-        assert!(detector.inspect_rgb24(w as u32, h as u32, &empty).is_empty());
+        assert!(
+            detector
+                .inspect_rgb24(w as u32, h as u32, &empty)
+                .is_empty()
+        );
 
         // Frame 3: box reappears immediately -> must NOT re-trigger due to 1-frame hysteresis!
         assert!(
-            detector.inspect_rgb24(w as u32, h as u32, &with_box).is_empty(),
+            detector
+                .inspect_rgb24(w as u32, h as u32, &with_box)
+                .is_empty(),
             "1-frame occlusion must not falsely re-trigger same unpicked label"
         );
 
         // Frames 4 & 5: player actually picks up the item (gone for 2 consecutive frames).
-        assert!(detector.inspect_rgb24(w as u32, h as u32, &empty).is_empty());
-        assert!(detector.inspect_rgb24(w as u32, h as u32, &empty).is_empty());
+        assert!(
+            detector
+                .inspect_rgb24(w as u32, h as u32, &empty)
+                .is_empty()
+        );
+        assert!(
+            detector
+                .inspect_rgb24(w as u32, h as u32, &empty)
+                .is_empty()
+        );
 
         // Frame 6: a genuinely new jackpot drops -> triggers cleanly!
-        assert_eq!(detector.inspect_rgb24(w as u32, h as u32, &with_box).len(), 1);
+        assert_eq!(
+            detector.inspect_rgb24(w as u32, h as u32, &with_box).len(),
+            1
+        );
     }
 
     #[test]

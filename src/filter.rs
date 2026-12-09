@@ -116,8 +116,7 @@ pub fn discover_poe2_filter_dirs() -> Vec<PathBuf> {
 
     #[cfg(not(windows))]
     {
-        let proton_suffix =
-            "steamapps/compatdata/2694490/pfx/drive_c/users/steamuser/Documents/My Games/Path of Exile 2";
+        let proton_suffix = "steamapps/compatdata/2694490/pfx/drive_c/users/steamuser/Documents/My Games/Path of Exile 2";
         for steam_root in discover_steam_library_roots() {
             let path = steam_root.join(proton_suffix);
             if !candidates.contains(&path) {
@@ -136,11 +135,15 @@ pub fn render_poe2_filter_snippet(
     sound_subdir: Option<&str>,
 ) -> String {
     let mut out = String::new();
-    out.push_str("# ============================================================================\n");
+    out.push_str(
+        "# ============================================================================\n",
+    );
     out.push_str("# Path of Buttplug 2 - Path of Exile 2 Loot Filter Snippet\n");
     out.push_str("# Copy these CustomAlertSound / SetBorderColor lines into your .filter rules,\n");
     out.push_str("# or save this file as PathOfButtplug2.filter in your PoE2 filter folder.\n");
-    out.push_str("# ============================================================================\n\n");
+    out.push_str(
+        "# ============================================================================\n\n",
+    );
 
     let rules: &[(&str, &str, &[&str])] = &[
         (
@@ -151,11 +154,7 @@ pub fn render_poe2_filter_snippet(
                 r#"BaseType == "Mirror of Kalandra" "Divine Orb" "Perfect Jeweller's Orb" "Hinekora's Lock""#,
             ],
         ),
-        (
-            "unique",
-            "Unique drops",
-            &[r#"Rarity == Unique"#],
-        ),
+        ("unique", "Unique drops", &[r#"Rarity == Unique"#]),
         (
             "rare",
             "Waystones & high-tier maps / rare jewelry",
@@ -177,18 +176,17 @@ pub fn render_poe2_filter_snippet(
                 r#"BaseType == "Orb of Augmentation" "Orb of Transmutation" "Artificer's Orb" "Lesser Jeweller's Orb""#,
             ],
         ),
-        (
-            "trash",
-            "Rare equipment",
-            &[r#"Rarity == Rare"#],
-        ),
+        ("trash", "Rare equipment", &[r#"Rarity == Rare"#]),
     ];
 
     for &(tier, desc, conditions) in rules {
         let Some(profile) = config.tiers.get(tier) else {
             continue;
         };
-        out.push_str(&format!("# Tier: {} ({}) - {}\n", tier, profile.label, desc));
+        out.push_str(&format!(
+            "# Tier: {} ({}) - {}\n",
+            tier, profile.label, desc
+        ));
         out.push_str("Show\n");
         for cond in conditions {
             out.push_str(&format!("    {cond}\n"));

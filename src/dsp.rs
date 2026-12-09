@@ -169,7 +169,9 @@ impl BandMatcher {
                     break;
                 }
                 for &f in &sym.frequencies_hz {
-                    if !f.is_finite() || f <= guard_offset_hz + 20.0 || f + guard_offset_hz >= nyquist
+                    if !f.is_finite()
+                        || f <= guard_offset_hz + 20.0
+                        || f + guard_offset_hz >= nyquist
                     {
                         valid = false;
                         break;
@@ -710,12 +712,8 @@ impl TonePatternDetector {
                 }
             } else {
                 for band in &mut self.bands {
-                    let (maybe_match, trace) = band.inspect_windowed(
-                        &self.windowed,
-                        rms,
-                        timestamp_ms,
-                        &self.options,
-                    );
+                    let (maybe_match, trace) =
+                        band.inspect_windowed(&self.windowed, rms, timestamp_ms, &self.options);
                     if trace.best_snr > frame_telemetry.peak_snr {
                         frame_telemetry.peak_snr = trace.best_snr;
                         frame_telemetry.peak_freq_hz = trace.best_frequencies_hz.first().copied();
@@ -868,7 +866,11 @@ mod tests {
             *dst = (*dst + *src).clamp(-1.0, 1.0);
         }
         let matches = detector.push(&mixed);
-        assert_eq!(matches.len(), 1, "should recover jackpot cue under loud noise");
+        assert_eq!(
+            matches.len(),
+            1,
+            "should recover jackpot cue under loud noise"
+        );
         assert_eq!(matches[0].tier, "jackpot");
     }
 
@@ -880,7 +882,8 @@ mod tests {
         let mut noise = deterministic_noise(48_000 * 15, 0.5, 1337);
         for (i, sample) in noise.iter_mut().enumerate() {
             let t = i as f32 / 48_000.0;
-            *sample = (*sample + 0.3 * (2.0 * std::f32::consts::PI * 180.0 * t).sin()
+            *sample = (*sample
+                + 0.3 * (2.0 * std::f32::consts::PI * 180.0 * t).sin()
                 + 0.2 * (2.0 * std::f32::consts::PI * 640.0 * t).sin())
             .clamp(-1.0, 1.0);
         }
@@ -918,9 +921,20 @@ mod tests {
     #[test]
     fn processes_back_to_back_drops_in_single_chunk_and_tiny_chunks() {
         let cfg = AppConfig::default();
-        let rare = render_signature(&default_audible_signature("rare").unwrap(), 48_000, 65, 30, 0.25);
-        let jackpot =
-            render_signature(&default_audible_signature("jackpot").unwrap(), 48_000, 65, 30, 0.25);
+        let rare = render_signature(
+            &default_audible_signature("rare").unwrap(),
+            48_000,
+            65,
+            30,
+            0.25,
+        );
+        let jackpot = render_signature(
+            &default_audible_signature("jackpot").unwrap(),
+            48_000,
+            65,
+            30,
+            0.25,
+        );
         let mut combined = Vec::new();
         combined.extend_from_slice(&rare);
         combined.extend(std::iter::repeat_n(0.0_f32, 12_000));
@@ -1023,13 +1037,25 @@ mod tests {
         let cfg = AppConfig::default();
         let mut detector = TonePatternDetector::from_config(&cfg, 192_000);
 
-        let audible = render_signature(&default_audible_signature("jackpot").unwrap(), 192_000, 68, 28, 0.25);
+        let audible = render_signature(
+            &default_audible_signature("jackpot").unwrap(),
+            192_000,
+            68,
+            28,
+            0.25,
+        );
         let m1 = detector.push(&audible);
         assert_eq!(m1.len(), 1);
         assert_eq!(m1[0].tier, "jackpot");
         assert_eq!(m1[0].band, DetectionBand::Audible);
 
-        let ultra = render_signature(&default_ultrasonic_signature("unique").unwrap(), 192_000, 68, 28, 0.22);
+        let ultra = render_signature(
+            &default_ultrasonic_signature("unique").unwrap(),
+            192_000,
+            68,
+            28,
+            0.22,
+        );
         let m2 = detector.push(&ultra);
         assert_eq!(m2.len(), 1);
         assert_eq!(m2[0].tier, "unique");
@@ -1050,7 +1076,11 @@ mod tests {
         let mut detector = TonePatternDetector::from_config(&cfg, 48_000);
         let audio = render_signature(&repeated, 48_000, 65, 28, 0.25);
         let matches = detector.push(&audio);
-        assert_eq!(matches.len(), 1, "pattern with repeated consecutive symbol [a, a, i] must trigger");
+        assert_eq!(
+            matches.len(),
+            1,
+            "pattern with repeated consecutive symbol [a, a, i] must trigger"
+        );
         assert_eq!(matches[0].tier, "jackpot");
     }
 }

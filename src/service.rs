@@ -166,8 +166,14 @@ impl LootHapticsService {
 
         let Some(profile) = profile else {
             let reason = format!("Unknown tier: {}", event.tier);
-            self.record_rejected(&tier_key, event.label.as_deref(), &source, event.confidence, &reason)
-                .await;
+            self.record_rejected(
+                &tier_key,
+                event.label.as_deref(),
+                &source,
+                event.confidence,
+                &reason,
+            )
+            .await;
             return TriggerResult {
                 accepted: false,
                 reason: Some(reason),
@@ -249,7 +255,10 @@ impl LootHapticsService {
                 } else {
                     // Reject without disturbing the active playback or dropping its cancel channel!
                     let reason = if !safety.preempt_higher_priority {
-                        format!("Tier {} is already active (preemption disabled)", active.tier)
+                        format!(
+                            "Tier {} is already active (preemption disabled)",
+                            active.tier
+                        )
                     } else {
                         format!("Higher-priority tier {} is already active", active.tier)
                     };
@@ -366,7 +375,9 @@ impl LootHapticsService {
             }
             Ok(_completed_or_preempted_midway) => {
                 let completed_ms = (self.clock)();
-                inner.last_triggered_ms.insert(tier_key.clone(), completed_ms);
+                inner
+                    .last_triggered_ms
+                    .insert(tier_key.clone(), completed_ms);
                 inner.state.last_tier = Some(tier_key.clone());
                 inner.state.last_label = Some(label.clone());
                 inner.state.last_source = Some(source.clone());
@@ -620,7 +631,10 @@ mod tests {
     #[tokio::test]
     async fn higher_priority_tier_preempts_lower_priority_playback() {
         let bridge = Arc::new(MockBridge::new(true, false, 600));
-        let service = Arc::new(LootHapticsService::new(bridge.clone(), AppConfig::default()));
+        let service = Arc::new(LootHapticsService::new(
+            bridge.clone(),
+            AppConfig::default(),
+        ));
 
         let svc1 = service.clone();
         let slow_trash = tokio::spawn(async move {
@@ -654,7 +668,10 @@ mod tests {
     #[tokio::test]
     async fn lower_priority_tier_does_not_interrupt_higher_priority_playback() {
         let bridge = Arc::new(MockBridge::new(true, false, 280));
-        let service = Arc::new(LootHapticsService::new(bridge.clone(), AppConfig::default()));
+        let service = Arc::new(LootHapticsService::new(
+            bridge.clone(),
+            AppConfig::default(),
+        ));
 
         let svc1 = service.clone();
         let started = tokio::time::Instant::now();
@@ -679,7 +696,10 @@ mod tests {
             })
             .await;
 
-        assert!(!trash_res.accepted, "trash must be rejected while jackpot is active");
+        assert!(
+            !trash_res.accepted,
+            "trash must be rejected while jackpot is active"
+        );
         assert!(trash_res.reason.unwrap().contains("Higher-priority"));
 
         let jackpot_res = jackpot_task.await.unwrap();
