@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  APP_NAME: poe2-buttplug
+  APP_NAME: pathofbuttplug2
 
 jobs:
   check:

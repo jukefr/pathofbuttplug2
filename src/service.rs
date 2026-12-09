@@ -1,5 +1,5 @@
-use crate::config::{AppConfig, HapticStep, TierProfile};
-use crate::intiface::HapticBridge;
+use crate::config::{AppConfig, HapticStep, SafetyConfig, TierProfile};
+use crate::intiface::{BridgeTarget, HapticBridge};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -122,10 +122,7 @@ impl LootHapticsService {
 
     pub async fn update_config(&self, new_config: AppConfig) {
         self.bridge
-            .set_target(
-                new_config.intiface_url.clone(),
-                new_config.device_name.clone(),
-            )
+            .set_target(BridgeTarget::from_config(&new_config))
             .await;
         *self.config.write().await = new_config;
     }
@@ -187,6 +184,30 @@ impl LootHapticsService {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| profile.label.clone());
+
+        if !profile.enabled {
+            let reason = format!("Tier {tier_key} is disabled");
+            self.record_rejected(&tier_key, Some(&label), &source, event.confidence, &reason)
+                .await;
+            return TriggerResult {
+                accepted: false,
+                reason: Some(reason),
+                profile: Some(profile),
+                preempted: false,
+            };
+        }
+
+        if profile.steps.is_empty() {
+            let reason = format!("Tier {tier_key} has no vibration steps configured");
+            self.record_rejected(&tier_key, Some(&label), &source, event.confidence, &reason)
+                .await;
+            return TriggerResult {
+                accepted: false,
+                reason: Some(reason),
+                profile: Some(profile),
+                preempted: false,
+            };
+        }
 
         let now_ms = (self.clock)();
         let (playback_id, cancel_rx, preempted, start_stop_gen) = {
@@ -301,16 +322,7 @@ impl LootHapticsService {
         };
 
         // Scale and safety-clamp every haptic step.
-        let scaled_steps: Vec<HapticStep> = profile
-            .steps
-            .iter()
-            .map(|step| HapticStep {
-                intensity: (step.intensity * safety.intensity_scale)
-                    .clamp(0.0, safety.max_intensity),
-                duration_ms: step.duration_ms,
-                pause_ms: step.pause_ms,
-            })
-            .collect();
+        let scaled_steps = scale_and_clamp_steps(&profile.steps, &safety);
 
         // Serialize device writes (if preempted, previous play_pattern exits immediately and drops lock).
         let _play_guard = self.playback_lock.lock().await;
@@ -323,6 +335,8 @@ impl LootHapticsService {
             if !self.bridge.connected().await {
                 if let Err(err) = self.bridge.connect().await {
                     Err(err)
+                } else if *cancel_rx.borrow() {
+                    Ok(false)
                 } else {
                     self.bridge.play_pattern(&scaled_steps, cancel_rx).await
                 }
@@ -434,6 +448,173 @@ impl LootHapticsService {
         }
     }
 
+    /// Live-preview a draft vibration pattern (for TUI vibration editor & setup wizard).
+    /// Always applies strict safety clamping, respects emergency stop, preempts any current
+    /// playback, and does not consume normal tier cooldowns.
+    pub async fn preview_pattern(
+        &self,
+        tier: &str,
+        label: &str,
+        steps: &[HapticStep],
+        safety: &SafetyConfig,
+    ) -> TriggerResult {
+        let tier_key = tier.trim().to_lowercase();
+        let display_label = if label.trim().is_empty() {
+            format!("{tier_key} (preview)")
+        } else {
+            label.to_string()
+        };
+
+        if steps.is_empty() {
+            let reason = format!("Tier {tier_key} has no vibration steps configured");
+            self.record_rejected(&tier_key, Some(&display_label), "preview", None, &reason)
+                .await;
+            return TriggerResult {
+                accepted: false,
+                reason: Some(reason),
+                profile: None,
+                preempted: false,
+            };
+        }
+
+        let (playback_id, cancel_rx, preempted, start_stop_gen) = {
+            let mut inner = self.inner.lock().await;
+            let preempted = if let Some(active) = inner.active.take() {
+                let _ = active.cancel_tx.send(true);
+                true
+            } else {
+                false
+            };
+            let id = inner.next_playback_id;
+            inner.next_playback_id += 1;
+            let start_stop_gen = inner.stop_generation;
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            inner.active = Some(ActivePlayback {
+                id,
+                tier: tier_key.clone(),
+                priority: u8::MAX,
+                cancel_tx,
+            });
+            inner.state.active_tier = Some(tier_key.clone());
+            (id, cancel_rx, preempted, start_stop_gen)
+        };
+
+        let scaled_steps = scale_and_clamp_steps(steps, safety);
+        let _play_guard = self.playback_lock.lock().await;
+
+        let mut started_playback = false;
+        let result = if *cancel_rx.borrow() {
+            Ok(false)
+        } else {
+            started_playback = true;
+            if !self.bridge.connected().await {
+                if let Err(err) = self.bridge.connect().await {
+                    Err(err)
+                } else if *cancel_rx.borrow() {
+                    Ok(false)
+                } else {
+                    self.bridge.play_pattern(&scaled_steps, cancel_rx).await
+                }
+            } else {
+                self.bridge.play_pattern(&scaled_steps, cancel_rx).await
+            }
+        };
+
+        let mut inner = self.inner.lock().await;
+        if inner
+            .active
+            .as_ref()
+            .map(|a| a.id == playback_id)
+            .unwrap_or(false)
+        {
+            inner.active = None;
+            inner.state.active_tier = None;
+        }
+        let emergency_stopped = inner.stop_generation != start_stop_gen;
+
+        match result {
+            Ok(false) if emergency_stopped || !started_playback => {
+                let reason = if emergency_stopped {
+                    "Cancelled by emergency stop".to_string()
+                } else {
+                    "Preempted before playback started".to_string()
+                };
+                inner.state.rejected_events += 1;
+                Self::push_history(
+                    &mut inner,
+                    &self.event_tx,
+                    HistoryEntry {
+                        timestamp: Utc::now(),
+                        tier: tier_key,
+                        label: display_label,
+                        source: "preview".into(),
+                        accepted: false,
+                        preempted,
+                        confidence: None,
+                        reason: Some(reason.clone()),
+                    },
+                );
+                TriggerResult {
+                    accepted: false,
+                    reason: Some(reason),
+                    profile: None,
+                    preempted,
+                }
+            }
+            Ok(_) => {
+                inner.state.last_tier = Some(tier_key.clone());
+                inner.state.last_label = Some(display_label.clone());
+                inner.state.last_source = Some("preview".into());
+                inner.state.last_triggered_at = Some(Utc::now());
+                inner.state.accepted_events += 1;
+                Self::push_history(
+                    &mut inner,
+                    &self.event_tx,
+                    HistoryEntry {
+                        timestamp: Utc::now(),
+                        tier: tier_key,
+                        label: display_label,
+                        source: "preview".into(),
+                        accepted: true,
+                        preempted,
+                        confidence: None,
+                        reason: None,
+                    },
+                );
+                TriggerResult {
+                    accepted: true,
+                    reason: None,
+                    profile: None,
+                    preempted,
+                }
+            }
+            Err(err) => {
+                let reason = err.to_string();
+                inner.state.rejected_events += 1;
+                Self::push_history(
+                    &mut inner,
+                    &self.event_tx,
+                    HistoryEntry {
+                        timestamp: Utc::now(),
+                        tier: tier_key,
+                        label: display_label,
+                        source: "preview".into(),
+                        accepted: false,
+                        preempted,
+                        confidence: None,
+                        reason: Some(reason.clone()),
+                    },
+                );
+                TriggerResult {
+                    accepted: false,
+                    reason: Some(reason),
+                    profile: None,
+                    preempted,
+                }
+            }
+        }
+    }
+
     async fn record_rejected(
         &self,
         tier: &str,
@@ -471,6 +652,36 @@ impl LootHapticsService {
         inner.history.push_back(entry.clone());
         let _ = tx.send(entry);
     }
+}
+
+fn scale_and_clamp_steps(steps: &[HapticStep], safety: &SafetyConfig) -> Vec<HapticStep> {
+    const NON_FINITE_FAILSAFE_CAP: f64 = 0.5;
+    let max_intensity = if safety.max_intensity.is_finite() {
+        safety.max_intensity.clamp(0.05, 1.0)
+    } else {
+        NON_FINITE_FAILSAFE_CAP
+    };
+    let intensity_scale = if safety.intensity_scale.is_finite() {
+        safety.intensity_scale.clamp(0.05, 2.0)
+    } else {
+        1.0
+    };
+    steps
+        .iter()
+        .take(crate::vibes::MAX_PATTERN_STEPS)
+        .map(|step| {
+            let base = if step.intensity.is_finite() {
+                step.intensity.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            HapticStep {
+                intensity: (base * intensity_scale).clamp(0.0, max_intensity),
+                duration_ms: step.duration_ms.clamp(10, 10_000),
+                pause_ms: step.pause_ms.min(10_000),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -534,7 +745,15 @@ mod tests {
             Ok(())
         }
 
-        async fn set_target(&self, _url: String, _preferred: Option<String>) {}
+        async fn start_scanning(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn stop_scanning(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn set_target(&self, _target: BridgeTarget) {}
 
         async fn play_pattern(
             &self,
@@ -765,5 +984,133 @@ mod tests {
             })
             .await;
         assert!(retry.accepted);
+    }
+
+    #[tokio::test]
+    async fn disabled_tier_and_empty_steps_are_rejected_without_vibrating() {
+        let bridge = Arc::new(MockBridge::new(true, false, 0));
+        let mut cfg = AppConfig::default();
+        cfg.tiers.get_mut("trash").unwrap().enabled = false;
+        cfg.tiers.get_mut("normal").unwrap().steps.clear();
+        let service = LootHapticsService::new(bridge.clone(), cfg);
+
+        let disabled = service
+            .trigger(LootEvent {
+                tier: "trash".into(),
+                label: None,
+                source: Some("audio".into()),
+                confidence: None,
+            })
+            .await;
+        assert!(!disabled.accepted);
+        assert!(disabled.reason.unwrap().contains("disabled"));
+
+        let empty = service
+            .trigger(LootEvent {
+                tier: "normal".into(),
+                label: None,
+                source: Some("audio".into()),
+                confidence: None,
+            })
+            .await;
+        assert!(!empty.accepted);
+        assert!(empty.reason.unwrap().contains("no vibration steps"));
+        assert!(bridge.recorded.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn preview_pattern_clamps_safety_and_does_not_consume_normal_cooldown() {
+        let now = Arc::new(AtomicI64::new(20_000));
+        let clock_ref = now.clone();
+        let bridge = Arc::new(MockBridge::new(true, false, 0));
+        let service = LootHapticsService::with_clock(
+            bridge.clone(),
+            AppConfig::default(),
+            Arc::new(move || clock_ref.load(Ordering::Relaxed)),
+        );
+
+        let draft_steps = vec![HapticStep {
+            intensity: 0.95,
+            duration_ms: 120,
+            pause_ms: 0,
+        }];
+        let draft_safety = SafetyConfig {
+            max_intensity: 0.45,
+            intensity_scale: 1.5,
+            preempt_higher_priority: true,
+        };
+
+        let preview = service
+            .preview_pattern("jackpot", "Jackpot Draft", &draft_steps, &draft_safety)
+            .await;
+        assert!(preview.accepted);
+
+        // Immediately trigger real jackpot at exact same timestamp — must succeed!
+        let real = service
+            .trigger(LootEvent {
+                tier: "jackpot".into(),
+                label: None,
+                source: Some("audio".into()),
+                confidence: None,
+            })
+            .await;
+        assert!(real.accepted);
+
+        let recorded = bridge.recorded.lock().await;
+        assert_eq!(recorded.len(), 2);
+        assert!((recorded[0][0].intensity - 0.45).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn preview_pattern_fails_safe_on_nan_safety_and_honors_emergency_stop() {
+        let bridge = Arc::new(MockBridge::new(true, false, 120));
+        let service = Arc::new(LootHapticsService::new(
+            bridge.clone(),
+            AppConfig::default(),
+        ));
+
+        let nan_safety = SafetyConfig {
+            max_intensity: f64::NAN,
+            intensity_scale: f64::INFINITY,
+            preempt_higher_priority: true,
+        };
+        let scaled = scale_and_clamp_steps(
+            &vec![
+                HapticStep {
+                    intensity: 1.0,
+                    duration_ms: 100,
+                    pause_ms: 0,
+                };
+                30
+            ],
+            &nan_safety,
+        );
+        assert_eq!(scaled.len(), crate::vibes::MAX_PATTERN_STEPS);
+        assert!(
+            (scaled[0].intensity - 0.5).abs() < 1e-6,
+            "NaN max_intensity must fail safe to 0.50, not 1.0"
+        );
+
+        let svc = service.clone();
+        let preview_handle = tokio::spawn(async move {
+            svc.preview_pattern(
+                "jackpot",
+                "Emergency Stop Preview",
+                &[HapticStep {
+                    intensity: 0.9,
+                    duration_ms: 500,
+                    pause_ms: 0,
+                }],
+                &SafetyConfig::default(),
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        service.emergency_stop().await.unwrap();
+        let res = preview_handle.await.unwrap();
+        assert!(!res.accepted);
+        assert!(res.reason.unwrap().contains("emergency stop"));
+        assert_eq!(service.state().await.rejected_events, 1);
     }
 }

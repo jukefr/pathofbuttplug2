@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const GITHUB_REPO: &str = "jukefr/pathofbuttplug2";
-pub const APP_BIN_NAME: &str = "poe2-buttplug";
+pub const APP_BIN_NAME: &str = "pathofbuttplug2";
 
 #[derive(Debug, Clone)]
 pub struct UpdateInfo {
@@ -147,7 +147,13 @@ fn select_best_release(
     best
 }
 
-/// Best-effort cleanup of stale Windows `.poe2-buttplug.old.*` rename-aside backups from prior updates.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_old_update_backup_name(name: &str) -> bool {
+    let current_prefix = format!(".{APP_BIN_NAME}.old.");
+    name.starts_with(current_prefix.as_str()) || name.starts_with(".poe2-buttplug.old.")
+}
+
+/// Best-effort cleanup of stale Windows `.pathofbuttplug2.old.*` (and legacy `.poe2-buttplug.old.*`) rename-aside backups from prior updates.
 pub fn cleanup_old_update_backups() {
     #[cfg(windows)]
     {
@@ -157,11 +163,10 @@ pub fn cleanup_old_update_backups() {
         let Some(parent) = exe.parent() else {
             return;
         };
-        let prefix = format!(".{APP_BIN_NAME}.old.");
         if let Ok(entries) = fs::read_dir(parent) {
             for entry in entries.flatten() {
                 if let Some(name) = entry.file_name().to_str()
-                    && name.starts_with(&prefix)
+                    && is_old_update_backup_name(name)
                 {
                     let _ = fs::remove_file(entry.path());
                 }
@@ -256,6 +261,15 @@ pub fn parse_tag_version(tag: &str) -> Result<Version> {
 }
 
 fn pick_asset<'a>(assets: &'a [GhAsset], suffixes: &[&str]) -> Option<&'a GhAsset> {
+    let preferred_prefix = format!("{APP_BIN_NAME}-");
+    for suffix in suffixes {
+        if let Some(asset) = assets
+            .iter()
+            .find(|a| a.name.starts_with(&preferred_prefix) && a.name.ends_with(suffix))
+        {
+            return Some(asset);
+        }
+    }
     for suffix in suffixes {
         if let Some(asset) = assets.iter().find(|a| a.name.ends_with(suffix)) {
             return Some(asset);
@@ -415,11 +429,11 @@ mod tests {
     #[test]
     fn parses_sha256sums_strictly() {
         let hash = "a".repeat(64);
-        let text = format!("{hash}  poe2-buttplug-v0.2.0-x86_64-unknown-linux-musl.tar.gz\n");
+        let text = format!("{hash}  pathofbuttplug2-v0.2.0-x86_64-unknown-linux-musl.tar.gz\n");
         assert_eq!(
             parse_checksum_for(
                 &text,
-                "poe2-buttplug-v0.2.0-x86_64-unknown-linux-musl.tar.gz"
+                "pathofbuttplug2-v0.2.0-x86_64-unknown-linux-musl.tar.gz"
             )
             .as_deref(),
             Some(hash.as_str())
@@ -454,7 +468,7 @@ mod tests {
             body: Some("- test".into()),
             assets: vec![
                 GhAsset {
-                    name: format!("poe2-buttplug-{tag}-x86_64-unknown-linux-musl.tar.gz"),
+                    name: format!("pathofbuttplug2-{tag}-x86_64-unknown-linux-musl.tar.gz"),
                     browser_download_url: "https://example.invalid/bin.tar.gz".into(),
                 },
                 GhAsset {
@@ -491,13 +505,35 @@ mod tests {
         {
             let mut zw = zip::ZipWriter::new(&mut cursor);
             let opts = zip::write::SimpleFileOptions::default();
-            zw.add_directory("poe2-buttplug/", opts).unwrap();
-            zw.start_file("poe2-buttplug/poe2-buttplug.exe", opts)
+            zw.add_directory("pathofbuttplug2/", opts).unwrap();
+            zw.start_file("pathofbuttplug2/pathofbuttplug2.exe", opts)
                 .unwrap();
             zw.write_all(b"MZfake-pe-binary").unwrap();
             zw.finish().unwrap();
         }
         let extracted = extract_binary_from_zip(cursor.get_ref()).unwrap();
         assert_eq!(extracted, b"MZfake-pe-binary");
+        assert!(is_old_update_backup_name(".pathofbuttplug2.old.1234"));
+        assert!(is_old_update_backup_name(".poe2-buttplug.old.5678"));
+        assert!(!is_old_update_backup_name("pathofbuttplug2.exe"));
+    }
+
+    #[test]
+    fn pick_asset_prefers_current_app_name_over_legacy_prefix() {
+        let assets = vec![
+            GhAsset {
+                name: "poe2-buttplug-v0.3.0-x86_64-unknown-linux-musl.tar.gz".into(),
+                browser_download_url: "https://example.invalid/old.tar.gz".into(),
+            },
+            GhAsset {
+                name: "pathofbuttplug2-v0.3.0-x86_64-unknown-linux-musl.tar.gz".into(),
+                browser_download_url: "https://example.invalid/new.tar.gz".into(),
+            },
+        ];
+        let picked = pick_asset(&assets, &["x86_64-unknown-linux-musl.tar.gz"]).unwrap();
+        assert_eq!(
+            picked.name,
+            "pathofbuttplug2-v0.3.0-x86_64-unknown-linux-musl.tar.gz"
+        );
     }
 }

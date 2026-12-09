@@ -5,12 +5,14 @@ $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $Repo = "jukefr/pathofbuttplug2"
-$App = "poe2-buttplug"
+$App = "pathofbuttplug2"
 $Target = "x86_64-pc-windows-msvc.zip"
-$InstallDir = if ($env:POE2_BUTTPLUG_INSTALL_DIR) {
+$InstallDir = if ($env:PATHOFBUTTPLUG2_INSTALL_DIR) {
+    $env:PATHOFBUTTPLUG2_INSTALL_DIR.TrimEnd('\', '/')
+} elseif ($env:POE2_BUTTPLUG_INSTALL_DIR) {
     $env:POE2_BUTTPLUG_INSTALL_DIR.TrimEnd('\', '/')
 } else {
-    Join-Path $env:LOCALAPPDATA "poe2-buttplug\bin"
+    Join-Path $env:LOCALAPPDATA "pathofbuttplug2\bin"
 }
 
 Write-Host "Finding latest $App release for Windows..."
@@ -20,7 +22,10 @@ $DownloadHeaders = @{ "User-Agent" = "$App-installer" }
 
 function Find-WindowsRelease($Candidate) {
     if (-not $Candidate -or $Candidate.draft) { return $null }
-    $asset = $Candidate.assets | Where-Object { $_.name -like "*$Target" } | Select-Object -First 1
+    $asset = $Candidate.assets | Where-Object { $_.name -like "$App-*$Target" } | Select-Object -First 1
+    if (-not $asset) {
+        $asset = $Candidate.assets | Where-Object { $_.name -like "*$Target" } | Select-Object -First 1
+    }
     $sums = $Candidate.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" } | Select-Object -First 1
     if ($asset -and $sums) {
         return @{ Release = $Candidate; Asset = $asset; Sums = $sums }

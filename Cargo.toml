@@ -1,8 +1,8 @@
 [package]
-name = "poe2-buttplug"
-version = "0.2.3"
+name = "pathofbuttplug2"
+version = "0.3.0"
 edition = "2024"
-description = "Cross-platform Intiface Central bridge for Path of Exile 2 loot drops and game events"
+description = "Cross-platform Buttplug v4 haptic bridge for Path of Exile 2 with a built-in Buttplug server and Intiface Central support"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/jukefr/pathofbuttplug2"
 readme = "README.md"
@@ -10,15 +10,20 @@ keywords = ["path-of-exile-2", "buttplug", "intiface", "haptics", "audio"]
 categories = ["command-line-utilities", "multimedia::audio"]
 
 [[bin]]
-name = "poe2-buttplug"
+name = "pathofbuttplug2"
 path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
+btleplug = "0.13"
 buttplug = "12.0"
 buttplug_core = "11.0"
+buttplug_server = "12.0"
+buttplug_server_device_config = "12.0"
+buttplug_server_hwmgr_btleplug = "12.0"
+buttplug_server_hwmgr_websocket = "12.0"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.6", features = ["derive", "env"] }
 clap_complete = "4.6"
@@ -39,6 +44,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal
 toml = "1"
 url = "2"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus = { version = "0.9", features = ["vendored"] }
+pulseaudio = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }

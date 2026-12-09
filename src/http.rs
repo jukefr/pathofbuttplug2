@@ -1,19 +1,27 @@
+use crate::config::{
+    AppConfig, HapticStep, ServerMode, load_config_without_creating, save_config,
+    validate_intiface_url,
+};
 use crate::intiface::HapticBridge;
 use crate::service::{LootEvent, LootHapticsService, TriggerResult};
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::sync::watch;
 
 #[derive(Clone)]
 pub struct HttpAppState {
     pub config_path: PathBuf,
     pub bridge: Arc<dyn HapticBridge>,
     pub service: Arc<LootHapticsService>,
+    pub config_reload_tx: Option<watch::Sender<AppConfig>>,
 }
 
 pub fn build_router(state: HttpAppState) -> Router {
@@ -22,17 +30,22 @@ pub fn build_router(state: HttpAppState) -> Router {
         .route("/health", get(health))
         .route("/status", get(status))
         .route("/config", get(config))
+        .route("/config/reload", post(config_reload))
         .route("/events", get(events))
         .route("/event", post(trigger_event))
         .route("/stop", post(emergency_stop))
         .route("/intiface/connect", post(intiface_connect))
         .route("/intiface/disconnect", post(intiface_disconnect))
+        .route("/bridge/scan/start", post(bridge_scan_start))
+        .route("/bridge/scan/stop", post(bridge_scan_stop))
+        .route("/bridge/select", post(bridge_select_device))
+        .route("/bridge/test", post(bridge_test_pulse))
         .with_state(state)
 }
 
 async fn index(State(state): State<HttpAppState>) -> Json<Value> {
     Json(json!({
-        "name": "poe2-buttplug",
+        "name": "pathofbuttplug2",
         "version": env!("CARGO_PKG_VERSION"),
         "configPath": state.config_path,
         "routes": [
@@ -40,11 +53,16 @@ async fn index(State(state): State<HttpAppState>) -> Json<Value> {
             "GET /health",
             "GET /status",
             "GET /config",
+            "POST /config/reload",
             "GET /events",
             "POST /event",
             "POST /stop",
             "POST /intiface/connect",
-            "POST /intiface/disconnect"
+            "POST /intiface/disconnect",
+            "POST /bridge/scan/start",
+            "POST /bridge/scan/stop",
+            "POST /bridge/select",
+            "POST /bridge/test"
         ]
     }))
 }
@@ -70,6 +88,63 @@ async fn config(State(state): State<HttpAppState>) -> Json<Value> {
     Json(serde_json::to_value(cfg).unwrap_or_else(|_| json!({})))
 }
 
+async fn config_reload(State(state): State<HttpAppState>) -> impl IntoResponse {
+    let (mut reloaded, existed) = match load_config_without_creating(&state.config_path) {
+        Ok(res) => res,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("Failed to load config: {err}") })),
+            );
+        }
+    };
+    if !existed {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "ok": false,
+                "error": format!("Config file does not exist at {}", state.config_path.display()),
+            })),
+        );
+    }
+    if reloaded.server_mode == ServerMode::External {
+        match validate_intiface_url(&reloaded.intiface_url) {
+            Ok(valid) => reloaded.intiface_url = valid,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err.to_string() })),
+                );
+            }
+        }
+    }
+
+    let previous = state.service.config().await;
+    let bridge_changed = reloaded.server_mode != previous.server_mode
+        || reloaded.intiface_url != previous.intiface_url
+        || reloaded.embedded != previous.embedded;
+
+    state.service.update_config(reloaded.clone()).await;
+    if let Some(ref tx) = state.config_reload_tx {
+        let _ = tx.send(reloaded.clone());
+    }
+    if bridge_changed {
+        let br = state.bridge.clone();
+        tokio::spawn(async move {
+            let _ = br.connect().await;
+        });
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "bridge_changed": bridge_changed,
+            "bridge": state.bridge.status().await,
+        })),
+    )
+}
+
 async fn events(State(state): State<HttpAppState>) -> Json<Value> {
     let history = state.service.history().await;
     Json(json!({ "events": history }))
@@ -93,6 +168,138 @@ async fn intiface_disconnect(State(state): State<HttpAppState>) -> impl IntoResp
     (
         StatusCode::OK,
         Json(json!({ "ok": true, "bridge": state.bridge.status().await })),
+    )
+}
+
+async fn bridge_scan_start(State(state): State<HttpAppState>) -> impl IntoResponse {
+    match state.bridge.start_scanning().await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "bridge": state.bridge.status().await })),
+        ),
+        Err(err) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn bridge_scan_stop(State(state): State<HttpAppState>) -> impl IntoResponse {
+    match state.bridge.stop_scanning().await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "bridge": state.bridge.status().await })),
+        ),
+        Err(err) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SelectDeviceRequest {
+    #[serde(default)]
+    device_name: Option<String>,
+}
+
+async fn bridge_select_device(
+    State(state): State<HttpAppState>,
+    payload: Result<Json<SelectDeviceRequest>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    let Json(req) = match payload {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("Invalid JSON body: {err}") })),
+            );
+        }
+    };
+
+    let clean = req
+        .device_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut cfg = state.service.config().await;
+    cfg.device_name = clean;
+    if let Err(err) = save_config(&cfg, &state.config_path) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("Failed to save config: {err}") })),
+        );
+    }
+    state.service.update_config(cfg.clone()).await;
+    if let Some(ref tx) = state.config_reload_tx {
+        let _ = tx.send(cfg);
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "bridge": state.bridge.status().await })),
+    )
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TestPulseRequest {
+    #[serde(default)]
+    tier: Option<String>,
+}
+
+async fn bridge_test_pulse(State(state): State<HttpAppState>, body: Bytes) -> impl IntoResponse {
+    let req: TestPulseRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        TestPulseRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": format!("Invalid JSON body: {err}") })),
+                );
+            }
+        }
+    };
+
+    let cfg = state.service.config().await;
+    let result = if let Some(raw_tier) = req.tier.filter(|s| !s.trim().is_empty()) {
+        let tier_key = raw_tier.trim().to_lowercase();
+        let Some(profile) = cfg.tiers.get(&tier_key) else {
+            let res = TriggerResult {
+                accepted: false,
+                reason: Some(format!("Unknown tier: {raw_tier}")),
+                profile: None,
+                preempted: false,
+            };
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))),
+            );
+        };
+        state
+            .service
+            .preview_pattern(
+                &tier_key,
+                &format!("CLI Test ({})", profile.label),
+                &profile.steps,
+                &cfg.safety,
+            )
+            .await
+    } else {
+        let steps = [HapticStep {
+            intensity: 0.35,
+            duration_ms: 240,
+            pause_ms: 0,
+        }];
+        state
+            .service
+            .preview_pattern("pair_test", "Pair Confirmation", &steps, &cfg.safety)
+            .await
+    };
+    let status = status_from_result(&result);
+    (
+        status,
+        Json(serde_json::to_value(result).unwrap_or_else(|_| json!({}))),
     )
 }
 
@@ -142,7 +349,11 @@ fn status_from_result(result: &TriggerResult) -> StatusCode {
     let reason = result.reason.as_deref().unwrap_or("");
     if reason.contains("cooling down") || reason.contains("already active") {
         StatusCode::TOO_MANY_REQUESTS
-    } else if reason.contains("Cancelled") || reason.contains("Preempted") {
+    } else if reason.contains("Cancelled")
+        || reason.contains("Preempted")
+        || reason.contains("is disabled")
+        || reason.contains("no vibration steps")
+    {
         StatusCode::CONFLICT
     } else if reason.contains("Unknown tier") {
         StatusCode::UNPROCESSABLE_ENTITY
@@ -155,7 +366,7 @@ fn status_from_result(result: &TriggerResult) -> StatusCode {
 mod tests {
     use super::*;
     use crate::config::{AppConfig, HapticStep};
-    use crate::intiface::BridgeStatus;
+    use crate::intiface::{BridgeStatus, BridgeTarget};
     use async_trait::async_trait;
     use axum::body::Body;
     use axum::http::Request;
@@ -207,7 +418,13 @@ mod tests {
             self.stops.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
-        async fn set_target(&self, _url: String, _preferred: Option<String>) {}
+        async fn start_scanning(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn stop_scanning(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn set_target(&self, _target: BridgeTarget) {}
         async fn play_pattern(
             &self,
             _steps: &[HapticStep],
@@ -228,6 +445,7 @@ mod tests {
             config_path: PathBuf::from("/tmp/config.toml"),
             bridge: bridge.clone(),
             service,
+            config_reload_tx: None,
         });
 
         let resp = app
@@ -283,5 +501,159 @@ mod tests {
             .unwrap();
         assert_eq!(disconn.status(), StatusCode::OK);
         assert_eq!(bridge.disconnects.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn disabled_tier_returns_conflict_status() {
+        let bridge = Arc::new(StubBridge::new());
+        let mut cfg = AppConfig::default();
+        cfg.tiers.get_mut("trash").unwrap().enabled = false;
+        let service = Arc::new(LootHapticsService::new(bridge.clone(), cfg));
+        let app = build_router(HttpAppState {
+            config_path: PathBuf::from("/tmp/config.toml"),
+            bridge,
+            service,
+            config_reload_tx: None,
+        });
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/event")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"tier":"trash"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn bridge_scan_and_select_endpoints_update_config_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let bridge = Arc::new(StubBridge::new());
+        let service = Arc::new(LootHapticsService::new(
+            bridge.clone(),
+            AppConfig::default(),
+        ));
+        let (reload_tx, reload_rx) = watch::channel(AppConfig::default());
+        let app = build_router(HttpAppState {
+            config_path: cfg_path.clone(),
+            bridge,
+            service: service.clone(),
+            config_reload_tx: Some(reload_tx),
+        });
+
+        let scan_start = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/bridge/scan/start")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scan_start.status(), StatusCode::OK);
+
+        let select = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/bridge/select")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"device_name":"Lovense Lush"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(select.status(), StatusCode::OK);
+        assert_eq!(
+            service.config().await.device_name.as_deref(),
+            Some("Lovense Lush")
+        );
+        assert_eq!(
+            reload_rx.borrow().device_name.as_deref(),
+            Some("Lovense Lush")
+        );
+        assert!(cfg_path.exists());
+
+        let scan_stop = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/bridge/scan/stop")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scan_stop.status(), StatusCode::OK);
+
+        let pulse = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/bridge/test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pulse.status(), StatusCode::ACCEPTED);
+
+        let tier_pulse = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/bridge/test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"tier":"rare"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tier_pulse.status(), StatusCode::ACCEPTED);
+
+        let bad_tier = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/bridge/test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"tier":"nope"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_tier.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Mutate config.toml externally (simulating CLI `server mode embedded`) and POST /config/reload.
+        let mut updated_on_disk = service.config().await;
+        updated_on_disk.server_mode = ServerMode::Embedded;
+        save_config(&updated_on_disk, &cfg_path).unwrap();
+
+        let reload = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/config/reload")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reload.status(), StatusCode::OK);
+        assert_eq!(service.config().await.server_mode, ServerMode::Embedded);
+        assert_eq!(reload_rx.borrow().server_mode, ServerMode::Embedded);
     }
 }

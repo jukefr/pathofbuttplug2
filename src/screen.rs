@@ -223,14 +223,37 @@ fn count_loot_boxes(w: usize, h: usize, rgb: &[u8], rule: &ScreenColorRule) -> u
 }
 
 /// Capture a single RGB24 desktop frame on Linux (`grim` on Wayland or `import` on X11) or Windows (DPI-aware GDI).
-pub fn capture_screen_rgb24() -> Result<(u32, u32, Vec<u8>)> {
+/// Returns `Ok(None)` if `shutdown_rx` fires while waiting for capture so shutdown never hangs.
+pub async fn capture_screen_rgb24(
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<Option<(u32, u32, Vec<u8>)>> {
+    if *shutdown_rx.borrow() {
+        return Ok(None);
+    }
+
     #[cfg(windows)]
     {
-        capture_windows_gdi_rgb24()
+        let mut task = tokio::task::spawn_blocking(capture_windows_gdi_rgb24);
+        tokio::select! {
+            res = &mut task => {
+                let frame = res
+                    .map_err(|e| anyhow::anyhow!("screen capture worker failed: {e}"))??;
+                Ok(Some(frame))
+            }
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return Ok(None);
+                }
+                let frame = task
+                    .await
+                    .map_err(|e| anyhow::anyhow!("screen capture worker failed: {e}"))??;
+                Ok(Some(frame))
+            }
+        }
     }
     #[cfg(target_os = "linux")]
     {
-        capture_linux_screen_rgb24()
+        capture_linux_screen_rgb24(shutdown_rx).await
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
@@ -241,7 +264,13 @@ pub fn capture_screen_rgb24() -> Result<(u32, u32, Vec<u8>)> {
 }
 
 #[cfg(target_os = "linux")]
-fn capture_linux_screen_rgb24() -> Result<(u32, u32, Vec<u8>)> {
+async fn capture_linux_screen_rgb24(
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<Option<(u32, u32, Vec<u8>)>> {
+    use std::process::Stdio;
+    use tokio::process::Command;
+    use tokio::time::{Duration, sleep};
+
     let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
     let has_x11 = std::env::var_os("DISPLAY").is_some();
 
@@ -260,14 +289,49 @@ fn capture_linux_screen_rgb24() -> Result<(u32, u32, Vec<u8>)> {
 
     let mut errors = Vec::new();
     for (cmd, args) in candidates {
-        match std::process::Command::new(cmd).args(args).output() {
-            Ok(output) if output.status.success() => return parse_ppm_p6(&output.stdout),
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                errors.push(format!("{cmd}: {}", stderr.trim()));
-            }
+        if *shutdown_rx.borrow() {
+            return Ok(None);
+        }
+        let child = match Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Ok(c) => c,
             Err(err) => {
                 errors.push(format!("{cmd}: {err}"));
+                continue;
+            }
+        };
+
+        let wait_fut = child.wait_with_output();
+        tokio::pin!(wait_fut);
+
+        tokio::select! {
+            out_res = &mut wait_fut => {
+                match out_res {
+                    Ok(output) if output.status.success() => {
+                        return parse_ppm_p6(&output.stdout).map(Some);
+                    }
+                    Ok(output) => {
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        errors.push(format!("{cmd}: {}", stderr.trim()));
+                    }
+                    Err(err) => {
+                        errors.push(format!("{cmd}: {err}"));
+                    }
+                }
+            }
+            _ = sleep(Duration::from_secs(3)) => {
+                errors.push(format!("{cmd}: timed out after 3s"));
+            }
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    return Ok(None);
+                }
             }
         }
     }

@@ -97,6 +97,8 @@ fn default_min_box_height() -> u32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TierProfile {
     pub label: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     #[serde(default = "default_priority")]
     pub priority: u8,
     pub cooldown_ms: u64,
@@ -246,10 +248,123 @@ fn default_intensity_scale() -> f64 {
     1.0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ServerMode {
+    /// Connect to an external Intiface Central / Buttplug WebSocket server (ws://...).
+    #[default]
+    External,
+    /// Run a built-in Buttplug v4 server inside pathofbuttplug2 (no external Intiface required).
+    Embedded,
+}
+
+impl ServerMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::External => "external",
+            Self::Embedded => "embedded",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::External => "External Intiface Central",
+            Self::Embedded => "Built-in Buttplug Server",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::External => "External Intiface",
+            Self::Embedded => "Built-in Server",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::External => Self::Embedded,
+            Self::Embedded => Self::External,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddedServerConfig {
+    /// Enable Bluetooth LE device discovery & control (BlueZ on Linux, WinRT on Windows).
+    #[serde(default = "default_true")]
+    pub bluetooth_le: bool,
+    /// Enable WebSocket Device Server for WiFi/DIY toys (ESP32/TCode/OSR/etc.).
+    #[serde(default)]
+    pub websocket_devices: bool,
+    /// TCP port for WebSocket Device Server when `websocket_devices` is enabled.
+    #[serde(default = "default_device_websocket_port")]
+    pub device_websocket_port: u16,
+    /// Listen on all interfaces (0.0.0.0) for WebSocket devices instead of localhost (127.0.0.1).
+    #[serde(default)]
+    pub websocket_listen_all: bool,
+    /// Expose a built-in simulated vibrator for offline pipeline testing without physical hardware.
+    #[serde(default)]
+    pub simulated_device: bool,
+    /// Optional custom Buttplug v5 base device-config JSON path (overrides built-in device database).
+    #[serde(default)]
+    pub device_config_path: Option<PathBuf>,
+    /// Optional custom Buttplug user-device-config JSON path (per-device overrides/extensions).
+    #[serde(default)]
+    pub user_device_config_path: Option<PathBuf>,
+}
+
+fn default_device_websocket_port() -> u16 {
+    54817
+}
+
+impl Default for EmbeddedServerConfig {
+    fn default() -> Self {
+        Self {
+            bluetooth_le: true,
+            websocket_devices: false,
+            device_websocket_port: default_device_websocket_port(),
+            websocket_listen_all: false,
+            simulated_device: false,
+            device_config_path: None,
+            user_device_config_path: None,
+        }
+    }
+}
+
+impl EmbeddedServerConfig {
+    pub fn enabled_transports(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.bluetooth_le {
+            out.push("bluetooth-le".to_string());
+        }
+        if self.websocket_devices {
+            let bind = if self.websocket_listen_all {
+                "0.0.0.0"
+            } else {
+                "127.0.0.1"
+            };
+            out.push(format!(
+                "websocket-devices({bind}:{})",
+                self.device_websocket_port
+            ));
+        }
+        if self.simulated_device {
+            out.push("simulated".to_string());
+        }
+        out
+    }
+
+    pub fn has_any_transport(&self) -> bool {
+        self.bluetooth_le || self.websocket_devices || self.simulated_device
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
+    #[serde(default)]
+    pub server_mode: ServerMode,
     #[serde(default = "default_intiface_url")]
     pub intiface_url: String,
     #[serde(default = "default_http_port")]
@@ -258,6 +373,8 @@ pub struct AppConfig {
     pub device_name: Option<String>,
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default)]
+    pub embedded: EmbeddedServerConfig,
     #[serde(default)]
     pub safety: SafetyConfig,
     #[serde(default)]
@@ -290,10 +407,12 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
+            server_mode: ServerMode::External,
             intiface_url: default_intiface_url(),
             http_port: default_http_port(),
             device_name: None,
             theme: default_theme(),
+            embedded: EmbeddedServerConfig::default(),
             safety: SafetyConfig::default(),
             audio: AudioConfig::default(),
             log_watcher: LogWatcherConfig::default(),
@@ -393,6 +512,7 @@ pub fn default_tiers() -> BTreeMap<String, TierProfile> {
         "trash".into(),
         TierProfile {
             label: "Maybe Valuable".into(),
+            enabled: true,
             priority: 1,
             cooldown_ms: 1600,
             steps: vec![HapticStep {
@@ -409,6 +529,7 @@ pub fn default_tiers() -> BTreeMap<String, TierProfile> {
         "normal".into(),
         TierProfile {
             label: "Currency".into(),
+            enabled: true,
             priority: 2,
             cooldown_ms: 1400,
             steps: vec![HapticStep {
@@ -425,6 +546,7 @@ pub fn default_tiers() -> BTreeMap<String, TierProfile> {
         "magic".into(),
         TierProfile {
             label: "Magic".into(),
+            enabled: true,
             priority: 3,
             cooldown_ms: 1200,
             steps: vec![
@@ -448,6 +570,7 @@ pub fn default_tiers() -> BTreeMap<String, TierProfile> {
         "rare".into(),
         TierProfile {
             label: "Rare / Maps".into(),
+            enabled: true,
             priority: 4,
             cooldown_ms: 1000,
             steps: vec![
@@ -476,6 +599,7 @@ pub fn default_tiers() -> BTreeMap<String, TierProfile> {
         "unique".into(),
         TierProfile {
             label: "Unique".into(),
+            enabled: true,
             priority: 6,
             cooldown_ms: 900,
             steps: vec![
@@ -509,6 +633,7 @@ pub fn default_tiers() -> BTreeMap<String, TierProfile> {
         "jackpot".into(),
         TierProfile {
             label: "Jackpot".into(),
+            enabled: true,
             priority: 10,
             cooldown_ms: 800,
             steps: vec![
@@ -548,6 +673,7 @@ pub fn default_tiers() -> BTreeMap<String, TierProfile> {
         "death".into(),
         TierProfile {
             label: "Player Death".into(),
+            enabled: true,
             priority: 7,
             cooldown_ms: 2000,
             steps: vec![
@@ -571,6 +697,7 @@ pub fn default_tiers() -> BTreeMap<String, TierProfile> {
         "level_up".into(),
         TierProfile {
             label: "Level Up".into(),
+            enabled: true,
             priority: 8,
             cooldown_ms: 2000,
             steps: vec![
@@ -599,6 +726,7 @@ pub fn default_tiers() -> BTreeMap<String, TierProfile> {
         "whisper".into(),
         TierProfile {
             label: "Whisper".into(),
+            enabled: true,
             priority: 3,
             cooldown_ms: 2500,
             steps: vec![
@@ -622,6 +750,7 @@ pub fn default_tiers() -> BTreeMap<String, TierProfile> {
         "area_entered".into(),
         TierProfile {
             label: "Area Entered".into(),
+            enabled: true,
             priority: 1,
             cooldown_ms: 3000,
             steps: vec![HapticStep {
@@ -637,32 +766,42 @@ pub fn default_tiers() -> BTreeMap<String, TierProfile> {
     tiers
 }
 
-pub fn config_dir() -> PathBuf {
+fn base_config_root() -> PathBuf {
     #[cfg(unix)]
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
         && !xdg.trim().is_empty()
     {
-        return PathBuf::from(xdg).join("poe2-buttplug");
+        return PathBuf::from(xdg);
     }
 
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("poe2-buttplug")
+    dirs::config_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn config_dir() -> PathBuf {
+    base_config_root().join("pathofbuttplug2")
+}
+
+pub fn legacy_config_dir() -> PathBuf {
+    base_config_root().join("poe2-buttplug")
 }
 
 pub fn default_config_path() -> PathBuf {
     config_dir().join("config.toml")
 }
 
-pub fn legacy_json_config_path() -> PathBuf {
-    config_dir().join("config.json")
+fn legacy_migration_candidates() -> Vec<PathBuf> {
+    vec![
+        config_dir().join("config.json"),
+        legacy_config_dir().join("config.toml"),
+        legacy_config_dir().join("config.json"),
+    ]
 }
 
 impl AppConfig {
     pub fn normalize(&mut self) -> Result<()> {
         if self.schema_version > CONFIG_SCHEMA_VERSION {
             bail!(
-                "Config schema_version {} is newer than supported version {}. Please upgrade poe2-buttplug.",
+                "Config schema_version {} is newer than supported version {}. Please upgrade pathofbuttplug2.",
                 self.schema_version,
                 CONFIG_SCHEMA_VERSION
             );
@@ -673,6 +812,32 @@ impl AppConfig {
         }
         if self.http_port == 0 {
             self.http_port = default_http_port();
+        }
+        if self.embedded.device_websocket_port == 0 {
+            self.embedded.device_websocket_port = default_device_websocket_port();
+        }
+        if self
+            .embedded
+            .device_config_path
+            .as_ref()
+            .is_some_and(|p| p.to_string_lossy().trim().is_empty())
+        {
+            self.embedded.device_config_path = None;
+        }
+        if self
+            .embedded
+            .user_device_config_path
+            .as_ref()
+            .is_some_and(|p| p.to_string_lossy().trim().is_empty())
+        {
+            self.embedded.user_device_config_path = None;
+        }
+        if self
+            .device_name
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            self.device_name = None;
         }
         if self.audio.source.trim().is_empty() {
             self.audio.source = default_audio_source();
@@ -704,10 +869,15 @@ impl AppConfig {
             self.tiers.entry(name).or_insert(default_tier);
         }
 
-        // Clamp step intensities and sanitize durations.
+        // Clamp step intensities, sanitize durations, and bound total step count.
         for tier in self.tiers.values_mut() {
+            tier.priority = tier.priority.clamp(1, 20);
             if tier.cooldown_ms == 0 {
                 tier.cooldown_ms = 500;
+            }
+            tier.cooldown_ms = tier.cooldown_ms.min(300_000);
+            if tier.steps.len() > crate::vibes::MAX_PATTERN_STEPS {
+                tier.steps.truncate(crate::vibes::MAX_PATTERN_STEPS);
             }
             for step in &mut tier.steps {
                 if !step.intensity.is_finite() {
@@ -717,6 +887,8 @@ impl AppConfig {
                 if step.duration_ms == 0 {
                     step.duration_ms = 50;
                 }
+                step.duration_ms = step.duration_ms.clamp(10, 10_000);
+                step.pause_ms = step.pause_ms.min(10_000);
             }
         }
         Ok(())
@@ -725,6 +897,23 @@ impl AppConfig {
     pub fn loot_tier_names() -> &'static [&'static str] {
         &["trash", "normal", "magic", "rare", "unique", "jackpot"]
     }
+}
+
+/// Validate that an Intiface Central WebSocket URL is a well-formed `ws://` or `wss://` endpoint.
+pub fn validate_intiface_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Intiface URL cannot be empty (expected ws:// or wss://)");
+    }
+    let parsed = url::Url::parse(trimmed)
+        .with_context(|| format!("Invalid Intiface WebSocket URL '{trimmed}'"))?;
+    if !matches!(parsed.scheme(), "ws" | "wss") {
+        bail!("Intiface URL must start with ws:// or wss:// (got '{trimmed}')");
+    }
+    if parsed.host_str().is_none() {
+        bail!("Intiface URL is missing a host (got '{trimmed}')");
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Legacy v0.1 TypeScript JSON config format for transparent migration.
@@ -798,6 +987,7 @@ fn migrate_legacy_json(text: &str) -> Result<AppConfig> {
             let key = name.trim().to_lowercase();
             let entry = cfg.tiers.entry(key.clone()).or_insert_with(|| TierProfile {
                 label: key.clone(),
+                enabled: true,
                 priority: 2,
                 cooldown_ms: 1000,
                 steps: vec![HapticStep {
@@ -864,6 +1054,8 @@ fn parse_json_config(text: &str) -> Result<AppConfig> {
         .map(|obj| {
             obj.contains_key("schema_version")
                 || obj.contains_key("intiface_url")
+                || obj.contains_key("server_mode")
+                || obj.contains_key("embedded")
                 || obj.contains_key("safety")
                 || obj.contains_key("log_watcher")
         })
@@ -879,38 +1071,66 @@ fn parse_json_config(text: &str) -> Result<AppConfig> {
     }
 }
 
-pub fn load_config(path: &Path) -> Result<AppConfig> {
+fn read_config_file(path: &Path) -> Result<AppConfig> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("Failed to read config at {}", path.display()))?;
+    let mut cfg = if path.extension().and_then(|e| e.to_str()) == Some("json")
+        || text.trim_start().starts_with('{')
+    {
+        parse_json_config(&text)?
+    } else {
+        toml::from_str::<AppConfig>(&text)
+            .with_context(|| format!("Failed to parse TOML config at {}", path.display()))?
+    };
+    cfg.normalize()?;
+    Ok(cfg)
+}
+
+fn load_config_with_fallbacks(
+    path: &Path,
+    fallbacks: &[PathBuf],
+    persist_if_missing: bool,
+) -> Result<(AppConfig, bool)> {
     if path.exists() {
-        let text = fs::read_to_string(path)
-            .with_context(|| format!("Failed to read config at {}", path.display()))?;
-        let mut cfg = if path.extension().and_then(|e| e.to_str()) == Some("json")
-            || text.trim_start().starts_with('{')
-        {
-            parse_json_config(&text)?
-        } else {
-            toml::from_str::<AppConfig>(&text)
-                .with_context(|| format!("Failed to parse TOML config at {}", path.display()))?
-        };
-        cfg.normalize()?;
-        return Ok(cfg);
+        return Ok((read_config_file(path)?, true));
     }
 
-    // Transparent migration from default legacy ~/.config/poe2-buttplug/config.json if present.
-    if path == default_config_path() {
-        let legacy_path = legacy_json_config_path();
+    for legacy_path in fallbacks {
         if legacy_path.exists() {
-            let text = fs::read_to_string(&legacy_path).with_context(|| {
-                format!("Failed to read legacy config at {}", legacy_path.display())
-            })?;
-            let cfg = migrate_legacy_json(&text)?;
-            save_config(&cfg, path)?;
-            return Ok(cfg);
+            let cfg = read_config_file(legacy_path)?;
+            if persist_if_missing {
+                save_config(&cfg, path)?;
+            }
+            return Ok((cfg, true));
         }
     }
 
     let mut cfg = AppConfig::default();
     cfg.normalize()?;
-    save_config(&cfg, path)?;
+    if persist_if_missing {
+        save_config(&cfg, path)?;
+    }
+    Ok((cfg, false))
+}
+
+/// Load an existing config (reading legacy `poe2-buttplug` or JSON configs if applicable),
+/// or return defaults WITHOUT writing to disk.
+pub fn load_config_without_creating(path: &Path) -> Result<(AppConfig, bool)> {
+    let fallbacks = if path == default_config_path() {
+        legacy_migration_candidates()
+    } else {
+        Vec::new()
+    };
+    load_config_with_fallbacks(path, &fallbacks, false)
+}
+
+pub fn load_config(path: &Path) -> Result<AppConfig> {
+    let fallbacks = if path == default_config_path() {
+        legacy_migration_candidates()
+    } else {
+        Vec::new()
+    };
+    let (cfg, _) = load_config_with_fallbacks(path, &fallbacks, true)?;
     Ok(cfg)
 }
 
@@ -1099,5 +1319,146 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn existing_v023_toml_without_tier_enabled_defaults_to_enabled_true() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("v023.toml");
+        fs::write(
+            &path,
+            r#"
+schema_version = 1
+intiface_url = "ws://127.0.0.1:12345"
+
+[tiers.jackpot]
+label = "My Jackpot"
+priority = 10
+cooldown_ms = 700
+steps = [{ intensity = 0.9, duration_ms = 120, pause_ms = 20 }]
+"#,
+        )
+        .unwrap();
+
+        let cfg = load_config(&path).unwrap();
+        assert!(cfg.tiers["jackpot"].enabled);
+        assert_eq!(cfg.tiers["jackpot"].label, "My Jackpot");
+        assert_eq!(cfg.tiers["jackpot"].cooldown_ms, 700);
+    }
+
+    #[test]
+    fn load_config_without_creating_detects_first_launch_cleanly() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("fresh.toml");
+        let (cfg, existed) = load_config_without_creating(&path).unwrap();
+        assert!(!existed);
+        assert!(!path.exists());
+        assert!(cfg.tiers["jackpot"].enabled);
+
+        save_config(&cfg, &path).unwrap();
+        let (_cfg2, existed2) = load_config_without_creating(&path).unwrap();
+        assert!(existed2);
+    }
+
+    #[test]
+    fn clamps_extreme_priority_duration_and_pause() {
+        let mut cfg = AppConfig::default();
+        let tier = cfg.tiers.get_mut("rare").unwrap();
+        tier.priority = 0;
+        tier.cooldown_ms = 999_999;
+        tier.steps[0].duration_ms = 999_999;
+        tier.steps[0].pause_ms = 999_999;
+
+        cfg.normalize().unwrap();
+        let tier = &cfg.tiers["rare"];
+        assert_eq!(tier.priority, 1);
+        assert_eq!(tier.cooldown_ms, 300_000);
+        assert_eq!(tier.steps[0].duration_ms, 10_000);
+        assert_eq!(tier.steps[0].pause_ms, 10_000);
+    }
+
+    #[test]
+    fn validates_intiface_url_and_caps_excessive_pattern_steps() {
+        assert!(validate_intiface_url("ws://127.0.0.1:12345").is_ok());
+        assert!(validate_intiface_url("wss://example.com:443/buttplug").is_ok());
+        assert!(validate_intiface_url("").is_err());
+        assert!(validate_intiface_url("http://127.0.0.1:12345").is_err());
+        assert!(validate_intiface_url("ws://").is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.tiers.get_mut("rare").unwrap().steps = vec![
+            HapticStep {
+                intensity: 0.5,
+                duration_ms: 100,
+                pause_ms: 20,
+            };
+            40
+        ];
+        cfg.normalize().unwrap();
+        assert_eq!(
+            cfg.tiers["rare"].steps.len(),
+            crate::vibes::MAX_PATTERN_STEPS
+        );
+    }
+
+    #[test]
+    fn migrates_legacy_poe2_buttplug_config_into_pathofbuttplug2_path() {
+        let dir = tempdir().unwrap();
+        let new_path = dir.path().join("pathofbuttplug2").join("config.toml");
+        let old_toml = dir.path().join("poe2-buttplug").join("config.toml");
+        fs::create_dir_all(old_toml.parent().unwrap()).unwrap();
+        fs::write(
+            &old_toml,
+            r#"
+schema_version = 1
+intiface_url = "ws://127.0.0.1:54321"
+theme = "tokyo-night"
+"#,
+        )
+        .unwrap();
+
+        let fallbacks = vec![old_toml.clone()];
+        let (cfg_ro, existed_ro) =
+            load_config_with_fallbacks(&new_path, &fallbacks, false).unwrap();
+        assert!(existed_ro);
+        assert_eq!(cfg_ro.intiface_url, "ws://127.0.0.1:54321");
+        assert_eq!(cfg_ro.theme, "tokyo-night");
+        assert!(!new_path.exists(), "read-only load must not write to disk");
+
+        let (cfg_rw, existed_rw) = load_config_with_fallbacks(&new_path, &fallbacks, true).unwrap();
+        assert!(existed_rw);
+        assert_eq!(cfg_rw.intiface_url, "ws://127.0.0.1:54321");
+        assert!(new_path.exists(), "persisting load migrates to new path");
+    }
+
+    #[test]
+    fn embedded_server_config_roundtrips_and_normalizes_defaults() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("embedded.toml");
+
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.server_mode, ServerMode::External);
+        assert!(cfg.embedded.bluetooth_le);
+        assert!(!cfg.embedded.websocket_devices);
+        assert!(!cfg.embedded.simulated_device);
+        assert_eq!(cfg.embedded.device_websocket_port, 54817);
+
+        cfg.server_mode = ServerMode::Embedded;
+        cfg.embedded.websocket_devices = true;
+        cfg.embedded.device_websocket_port = 0;
+        cfg.embedded.device_config_path = Some(PathBuf::from(""));
+        cfg.device_name = Some("   ".into());
+        cfg.normalize().unwrap();
+
+        assert_eq!(cfg.embedded.device_websocket_port, 54817);
+        assert!(cfg.embedded.device_config_path.is_none());
+        assert!(cfg.device_name.is_none());
+
+        save_config(&cfg, &path).unwrap();
+        let reloaded = load_config(&path).unwrap();
+        assert_eq!(reloaded.server_mode, ServerMode::Embedded);
+        assert!(reloaded.embedded.bluetooth_le);
+        assert!(reloaded.embedded.websocket_devices);
+        assert_eq!(reloaded.embedded.device_websocket_port, 54817);
     }
 }

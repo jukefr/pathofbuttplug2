@@ -1,4 +1,4 @@
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", windows))]
 use anyhow::Context;
 use anyhow::Result;
 #[cfg(target_os = "linux")]
@@ -195,6 +195,58 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LinuxSourceTarget {
+    Auto,
+    DefaultMonitor,
+    ProcessName(String),
+    SinkInputIndex(u32),
+    SourceIndex(u32),
+    SourceName(String),
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_linux_source_target(requested: &str) -> LinuxSourceTarget {
+    let req = requested.trim();
+    if req.is_empty()
+        || req.eq_ignore_ascii_case("default")
+        || req.eq_ignore_ascii_case("@DEFAULT_MONITOR@")
+    {
+        return LinuxSourceTarget::DefaultMonitor;
+    }
+    if req.eq_ignore_ascii_case("auto") {
+        return LinuxSourceTarget::Auto;
+    }
+    for prefix in ["sink-input:", "pa-input:", "stream:", "pw-node:"] {
+        if let Some(rest) = strip_prefix_ignore_ascii_case(req, prefix) {
+            let token = rest.split_whitespace().next().unwrap_or(rest).trim();
+            if let Ok(idx) = token.parse::<u32>() {
+                return LinuxSourceTarget::SinkInputIndex(idx);
+            }
+        }
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(req, "source:") {
+        let token = rest.split_whitespace().next().unwrap_or(rest).trim();
+        if let Ok(idx) = token.parse::<u32>() {
+            return LinuxSourceTarget::SourceIndex(idx);
+        }
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(req, "process:") {
+        let mut clean = rest.trim();
+        // Strip display suffixes like " (stream 42)" or " (PID 1234)" emitted by `pathofbuttplug2 devices`.
+        let lower = clean.to_ascii_lowercase();
+        if let Some(pos) = lower.rfind(" (stream ").or_else(|| lower.rfind(" (pid ")) {
+            clean = clean[..pos].trim();
+        }
+        if clean.is_empty() {
+            return LinuxSourceTarget::Auto;
+        }
+        return LinuxSourceTarget::ProcessName(clean.to_string());
+    }
+    LinuxSourceTarget::SourceName(req.to_string())
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WindowsSourceTarget {
@@ -228,7 +280,7 @@ fn parse_windows_source_target(requested: &str) -> WindowsSourceTarget {
     }
     if let Some(rest) = strip_prefix_ignore_ascii_case(req, "process:") {
         let mut clean = rest.trim();
-        // Strip display suffix like " (PID 1234)" emitted by `poe2-buttplug devices`.
+        // Strip display suffix like " (PID 1234)" emitted by `pathofbuttplug2 devices`.
         if let Some(pos) = clean.to_ascii_lowercase().rfind(" (pid ") {
             clean = clean[..pos].trim();
         }
@@ -321,142 +373,1531 @@ impl CaptureLivenessMonitor {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use std::process::{Command, Stdio};
-    use tokio::io::AsyncReadExt;
-    use tokio::process::Command as AsyncCommand;
-    use tokio::time::{Duration, sleep};
+    use pulseaudio::protocol::{
+        self, Command, CommandReply, Descriptor, Prop, Props, SampleFormat,
+    };
+    use std::collections::HashSet;
+    use std::ffi::{CStr, CString};
+    use std::fs;
+    use std::io::{Cursor, Read, Write};
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::UnixStream as StdUnixStream;
+    use std::path::{Path, PathBuf};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream as AsyncUnixStream;
+    use tokio::time::{Duration, Instant, MissedTickBehavior, interval, sleep};
 
-    pub fn list_sources() -> Vec<AudioSourceInfo> {
-        let mut results = Vec::new();
-        let default_sink = Command::new("pactl")
-            .args(["get-default-sink"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    const MAX_PACKET_BYTES: usize = protocol::MAX_MEMBLOCKQ_LENGTH + 65_536;
 
-        if let Ok(output) = Command::new("pactl")
-            .args(["list", "short", "sources"])
-            .output()
-            && output.status.success()
+    #[derive(Debug)]
+    pub(super) struct PulsePacket {
+        pub desc: Descriptor,
+        pub payload: Vec<u8>,
+    }
+
+    /// Cancel-safe incremental frame parser for the PulseAudio native binary wire protocol.
+    #[derive(Default)]
+    pub(super) struct PulsePacketReader {
+        buf: Vec<u8>,
+        pos: usize,
+    }
+
+    impl PulsePacketReader {
+        pub(super) fn push(&mut self, bytes: &[u8]) {
+            self.buf.extend_from_slice(bytes);
+        }
+
+        pub(super) fn try_pop(&mut self) -> Result<Option<PulsePacket>> {
+            let avail = self.buf.len().saturating_sub(self.pos);
+            if avail < protocol::DESCRIPTOR_SIZE {
+                return Ok(None);
+            }
+            let header = &self.buf[self.pos..self.pos + protocol::DESCRIPTOR_SIZE];
+            let desc = protocol::read_descriptor(&mut Cursor::new(header))
+                .context("Failed to decode PulseAudio packet descriptor")?;
+            let payload_len = desc.length as usize;
+            if payload_len > MAX_PACKET_BYTES {
+                bail!("PulseAudio packet exceeds maximum size ({payload_len} bytes)");
+            }
+            let total = protocol::DESCRIPTOR_SIZE + payload_len;
+            if avail < total {
+                return Ok(None);
+            }
+            let payload_start = self.pos + protocol::DESCRIPTOR_SIZE;
+            let payload = self.buf[payload_start..payload_start + payload_len].to_vec();
+            self.pos += total;
+            if self.pos == self.buf.len() {
+                self.buf.clear();
+                self.pos = 0;
+            } else if self.pos >= 65_536 {
+                self.buf.drain(..self.pos);
+                self.pos = 0;
+            }
+            Ok(Some(PulsePacket { desc, payload }))
+        }
+    }
+
+    pub(super) fn parse_pulse_server_unix_paths(raw: &str) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for token in raw.split_whitespace() {
+            // Strip optional `{machine-id}` host constraint prefix used by PulseAudio server strings.
+            let stripped = if let Some(rest) = token.strip_prefix('{') {
+                match rest.find('}') {
+                    Some(close) => &rest[close + 1..],
+                    None => token,
+                }
+            } else {
+                token
+            };
+            let candidate =
+                if let Some(unix_path) = strip_prefix_ignore_ascii_case(stripped, "unix:") {
+                    unix_path
+                } else if stripped.starts_with('/') {
+                    stripped
+                } else {
+                    continue;
+                };
+            if !candidate.is_empty() {
+                let path = PathBuf::from(candidate);
+                if !out.contains(&path) {
+                    out.push(path);
+                }
+            }
+        }
+        out
+    }
+
+    fn current_effective_uid() -> Option<u32> {
+        let status = fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                let mut cols = rest.split_whitespace();
+                let real = cols.next();
+                let eff = cols.next().or(real)?;
+                return eff.parse::<u32>().ok();
+            }
+        }
+        None
+    }
+
+    fn append_legacy_runtime_sockets(pulse_dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(pulse_dir) else {
+            return;
+        };
+        let mut runtime_dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.ends_with("-runtime"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        runtime_dirs.sort();
+        for dir in runtime_dirs {
+            let sock = dir.join("native");
+            if !out.contains(&sock) {
+                out.push(sock);
+            }
+        }
+    }
+
+    pub(super) fn discover_pulse_socket_candidates(
+        pulse_server: Option<&str>,
+        pulse_runtime_path: Option<&str>,
+        xdg_runtime_dir: Option<&str>,
+        xdg_config_home: Option<&str>,
+        home: Option<&Path>,
+        uid: Option<u32>,
+    ) -> Vec<PathBuf> {
+        fn push_unique(out: &mut Vec<PathBuf>, p: PathBuf) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+
+        let mut out = Vec::new();
+        if let Some(server) = pulse_server {
+            for p in parse_pulse_server_unix_paths(server) {
+                push_unique(&mut out, p);
+            }
+        }
+        if let Some(rt) = pulse_runtime_path.filter(|s| !s.trim().is_empty()) {
+            let base = PathBuf::from(rt.trim());
+            push_unique(&mut out, base.join("native"));
+            push_unique(&mut out, base.join("pulse").join("native"));
+        }
+        if let Some(xdg) = xdg_runtime_dir.filter(|s| !s.trim().is_empty()) {
+            push_unique(
+                &mut out,
+                PathBuf::from(xdg.trim()).join("pulse").join("native"),
+            );
+        }
+        if let Some(id) = uid {
+            push_unique(
+                &mut out,
+                PathBuf::from(format!("/run/user/{id}/pulse/native")),
+            );
+        }
+        if let Some(cfg) = xdg_config_home.filter(|s| !s.trim().is_empty()) {
+            append_legacy_runtime_sockets(&PathBuf::from(cfg.trim()).join("pulse"), &mut out);
+        }
+        if let Some(h) = home {
+            append_legacy_runtime_sockets(&h.join(".config").join("pulse"), &mut out);
+            append_legacy_runtime_sockets(&h.join(".pulse"), &mut out);
+        }
+        push_unique(&mut out, PathBuf::from("/run/pulse/native"));
+        push_unique(&mut out, PathBuf::from("/var/run/pulse/native"));
+        out
+    }
+
+    pub(super) fn find_pulse_socket_candidates() -> Vec<PathBuf> {
+        let pulse_server = std::env::var("PULSE_SERVER").ok();
+        let pulse_runtime = std::env::var("PULSE_RUNTIME_PATH").ok();
+        let xdg_runtime = std::env::var("XDG_RUNTIME_DIR").ok();
+        let xdg_config = std::env::var("XDG_CONFIG_HOME").ok();
+        let home = dirs::home_dir();
+        let uid = current_effective_uid();
+
+        let candidates = discover_pulse_socket_candidates(
+            pulse_server.as_deref(),
+            pulse_runtime.as_deref(),
+            xdg_runtime.as_deref(),
+            xdg_config.as_deref(),
+            home.as_deref(),
+            uid,
+        );
+        candidates
+            .into_iter()
+            .filter(|p| {
+                fs::metadata(p)
+                    .map(|m| m.file_type().is_socket())
+                    .unwrap_or(false)
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn find_pulse_socket() -> Option<PathBuf> {
+        let candidates = find_pulse_socket_candidates();
+        candidates
+            .iter()
+            .find(|p| StdUnixStream::connect(p).is_ok())
+            .cloned()
+            .or_else(|| candidates.into_iter().next())
+    }
+
+    pub(super) fn read_pulse_cookie() -> Vec<u8> {
+        let mut candidates = Vec::new();
+        if let Ok(cookie_env) = std::env::var("PULSE_COOKIE")
+            && !cookie_env.trim().is_empty()
         {
-            for line in String::from_utf8_lossy(&output.stdout).lines() {
-                let cols: Vec<&str> = line.split('\t').collect();
-                if cols.len() >= 2 {
-                    let name = cols[1].trim().to_string();
-                    let is_monitor = name.ends_with(".monitor");
-                    let is_default = default_sink
-                        .as_deref()
-                        .map(|s| format!("{s}.monitor") == name)
-                        .unwrap_or(false);
+            candidates.push(PathBuf::from(cookie_env.trim()));
+        }
+        if let Ok(xdg_cfg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg_cfg.trim().is_empty()
+        {
+            candidates.push(PathBuf::from(xdg_cfg.trim()).join("pulse").join("cookie"));
+        }
+        if let Some(home) = dirs::home_dir() {
+            candidates.push(home.join(".config").join("pulse").join("cookie"));
+            candidates.push(home.join(".pulse-cookie"));
+        }
+        for path in candidates {
+            if let Ok(bytes) = fs::read(&path)
+                && !bytes.is_empty()
+                && bytes.len() <= 4096
+            {
+                return bytes;
+            }
+        }
+        Vec::new()
+    }
+
+    fn encode_cmd(seq: u32, cmd: &Command, protocol_version: u16) -> Result<Vec<u8>> {
+        let mut buf = Vec::with_capacity(256);
+        protocol::encode_command_message(&mut buf, seq, cmd, protocol_version)
+            .context("Failed to encode PulseAudio command")?;
+        Ok(buf)
+    }
+
+    fn decode_reply_payload<T: CommandReply>(payload: &[u8], protocol_version: u16) -> Result<T> {
+        let mut cursor = Cursor::new(payload);
+        let (_seq, cmd) = Command::read_tag_prefixed(&mut cursor, protocol_version)
+            .context("Failed to decode PulseAudio reply header")?;
+        match cmd {
+            Command::Reply => {
+                let mut ts = protocol::TagStructReader::new(&mut cursor, protocol_version);
+                T::read(&mut ts, protocol_version).context("Failed to decode PulseAudio reply body")
+            }
+            Command::Error(err) => bail!("PulseAudio server error: {err}"),
+            other => bail!("Unexpected PulseAudio command in reply: {other:?}"),
+        }
+    }
+
+    fn read_packet_sync<R: Read>(r: &mut R, reader: &mut PulsePacketReader) -> Result<PulsePacket> {
+        let mut scratch = [0u8; 8192];
+        loop {
+            if let Some(pkt) = reader.try_pop()? {
+                return Ok(pkt);
+            }
+            let n = r
+                .read(&mut scratch)
+                .context("PulseAudio socket read failed")?;
+            if n == 0 {
+                bail!("PulseAudio server closed the connection");
+            }
+            reader.push(&scratch[..n]);
+        }
+    }
+
+    fn rpc_reply_sync<T: CommandReply>(
+        stream: &mut StdUnixStream,
+        reader: &mut PulsePacketReader,
+        seq: &mut u32,
+        cmd: &Command,
+        protocol_version: u16,
+    ) -> Result<T> {
+        let req_seq = *seq;
+        *seq = seq.wrapping_add(1);
+        let bytes = encode_cmd(req_seq, cmd, protocol_version)?;
+        stream
+            .write_all(&bytes)
+            .context("Failed to write PulseAudio command")?;
+
+        loop {
+            let pkt = read_packet_sync(stream, reader)?;
+            if pkt.desc.channel != u32::MAX {
+                continue;
+            }
+            let mut cursor = Cursor::new(pkt.payload.as_slice());
+            let (resp_seq, resp_cmd) = Command::read_tag_prefixed(&mut cursor, protocol_version)
+                .context("Failed to decode PulseAudio control packet")?;
+            if resp_seq != req_seq {
+                continue;
+            }
+            return match resp_cmd {
+                Command::Reply => {
+                    let mut ts = protocol::TagStructReader::new(&mut cursor, protocol_version);
+                    T::read(&mut ts, protocol_version)
+                        .context("Failed to decode PulseAudio reply body")
+                }
+                Command::Error(err) => bail!("PulseAudio server error: {err}"),
+                other => bail!("Unexpected PulseAudio response: {other:?}"),
+            };
+        }
+    }
+
+    async fn read_packet_async(
+        stream: &mut AsyncUnixStream,
+        reader: &mut PulsePacketReader,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Option<PulsePacket>> {
+        let mut scratch = [0u8; 8192];
+        loop {
+            if let Some(pkt) = reader.try_pop()? {
+                return Ok(Some(pkt));
+            }
+            if *shutdown.borrow() {
+                return Ok(None);
+            }
+            tokio::select! {
+                res = stream.read(&mut scratch) => {
+                    let n = res.context("PulseAudio socket read failed")?;
+                    if n == 0 {
+                        bail!("PulseAudio server closed the connection");
+                    }
+                    reader.push(&scratch[..n]);
+                }
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn send_cmd_async(
+        stream: &mut AsyncUnixStream,
+        seq: &mut u32,
+        cmd: &Command,
+        protocol_version: u16,
+    ) -> Result<u32> {
+        let req_seq = *seq;
+        *seq = seq.wrapping_add(1);
+        let bytes = encode_cmd(req_seq, cmd, protocol_version)?;
+        stream
+            .write_all(&bytes)
+            .await
+            .context("Failed to write PulseAudio command")?;
+        Ok(req_seq)
+    }
+
+    async fn rpc_reply_async<T: CommandReply>(
+        stream: &mut AsyncUnixStream,
+        reader: &mut PulsePacketReader,
+        seq: &mut u32,
+        cmd: &Command,
+        protocol_version: u16,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Option<T>> {
+        let req_seq = send_cmd_async(stream, seq, cmd, protocol_version).await?;
+        let deadline = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(deadline);
+        loop {
+            let pkt = tokio::select! {
+                res = read_packet_async(stream, reader, shutdown) => {
+                    match res? {
+                        Some(p) => p,
+                        None => return Ok(None),
+                    }
+                }
+                _ = &mut deadline => {
+                    bail!("Timed out waiting for PipeWire/PulseAudio reply (seq {req_seq})");
+                }
+            };
+            if pkt.desc.channel != u32::MAX {
+                continue;
+            }
+            let mut cursor = Cursor::new(pkt.payload.as_slice());
+            let (resp_seq, resp_cmd) = Command::read_tag_prefixed(&mut cursor, protocol_version)
+                .context("Failed to decode PulseAudio control packet")?;
+            if resp_seq != req_seq {
+                continue;
+            }
+            return match resp_cmd {
+                Command::Reply => {
+                    let mut ts = protocol::TagStructReader::new(&mut cursor, protocol_version);
+                    let reply = T::read(&mut ts, protocol_version)
+                        .context("Failed to decode PulseAudio reply body")?;
+                    Ok(Some(reply))
+                }
+                Command::Error(err) => bail!("PulseAudio server error: {err}"),
+                other => bail!("Unexpected PulseAudio response: {other:?}"),
+            };
+        }
+    }
+
+    async fn rpc_ack_async(
+        stream: &mut AsyncUnixStream,
+        reader: &mut PulsePacketReader,
+        seq: &mut u32,
+        cmd: &Command,
+        protocol_version: u16,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<bool> {
+        let req_seq = send_cmd_async(stream, seq, cmd, protocol_version).await?;
+        let deadline = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(deadline);
+        loop {
+            let pkt = tokio::select! {
+                res = read_packet_async(stream, reader, shutdown) => {
+                    match res? {
+                        Some(p) => p,
+                        None => return Ok(false),
+                    }
+                }
+                _ = &mut deadline => {
+                    bail!("Timed out waiting for PipeWire/PulseAudio ack (seq {req_seq})");
+                }
+            };
+            if pkt.desc.channel != u32::MAX {
+                continue;
+            }
+            let mut cursor = Cursor::new(pkt.payload.as_slice());
+            let (resp_seq, resp_cmd) = Command::read_tag_prefixed(&mut cursor, protocol_version)
+                .context("Failed to decode PulseAudio control packet")?;
+            if resp_seq != req_seq {
+                continue;
+            }
+            return match resp_cmd {
+                Command::Reply => Ok(true),
+                Command::Error(err) => bail!("PulseAudio server error: {err}"),
+                other => bail!("Unexpected PulseAudio ack response: {other:?}"),
+            };
+        }
+    }
+
+    fn build_client_props(app_name: &str) -> Props {
+        let mut props = Props::new();
+        props.set(
+            Prop::ApplicationName,
+            CString::new(app_name).unwrap_or_else(|_| c"pathofbuttplug2".to_owned()),
+        );
+        props.set(Prop::ApplicationId, c"pathofbuttplug2");
+        if let Ok(pid) = CString::new(std::process::id().to_string()) {
+            props.set(Prop::ApplicationProcessId, pid);
+        }
+        props
+    }
+
+    fn cstr_to_string(s: &CStr) -> String {
+        s.to_string_lossy().into_owned()
+    }
+
+    fn prop_bytes_to_string(bytes: &[u8]) -> String {
+        let trimmed = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+        String::from_utf8_lossy(trimmed).into_owned()
+    }
+
+    fn prop_string(props: &Props, key: &CStr) -> String {
+        props
+            .get_bytes(key)
+            .map(prop_bytes_to_string)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn sink_input_display_name(info: &protocol::SinkInputInfo) -> String {
+        for key in [
+            Prop::ApplicationName.to_c_str(),
+            Prop::ApplicationProcessBinary.to_c_str(),
+            c"node.name",
+            Prop::MediaName.to_c_str(),
+        ] {
+            let val = prop_string(&info.props, key);
+            if !val.trim().is_empty() {
+                return val.trim().to_string();
+            }
+        }
+        cstr_to_string(&info.name)
+    }
+
+    pub(super) fn sink_input_matches(info: &protocol::SinkInputInfo, query_lower: &str) -> bool {
+        let query_norm = query_lower.replace([' ', '_', '-', '.'], "");
+        if query_norm.is_empty() {
+            return false;
+        }
+        let app_name = prop_string(&info.props, Prop::ApplicationName.to_c_str());
+        let bin_name = prop_string(&info.props, Prop::ApplicationProcessBinary.to_c_str());
+        let node_name = prop_string(&info.props, c"node.name");
+        let media_name = prop_string(&info.props, Prop::MediaName.to_c_str());
+        let icon_name = prop_string(&info.props, Prop::ApplicationIconName.to_c_str());
+        let stream_name = cstr_to_string(&info.name);
+        let hay =
+            format!("{app_name} {bin_name} {node_name} {media_name} {icon_name} {stream_name}")
+                .to_lowercase();
+        let hay_norm = hay.replace([' ', '_', '-', '.'], "");
+        hay.contains(query_lower) || hay_norm.contains(&query_norm)
+    }
+
+    pub(super) fn find_matching_sink_input<'a>(
+        inputs: &'a [protocol::SinkInputInfo],
+        query_lower: &str,
+        skip_indices: &HashSet<u32>,
+    ) -> Option<&'a protocol::SinkInputInfo> {
+        let mut fallback_corked = None;
+        for info in inputs {
+            if skip_indices.contains(&info.index) {
+                continue;
+            }
+            if sink_input_matches(info, query_lower) {
+                if !info.corked {
+                    return Some(info);
+                }
+                if fallback_corked.is_none() {
+                    fallback_corked = Some(info);
+                }
+            }
+        }
+        fallback_corked
+    }
+
+    fn detect_backend_label(server_name: Option<&str>, is_app_stream: bool) -> String {
+        let is_pipewire = server_name
+            .map(|s| s.to_ascii_lowercase().contains("pipewire"))
+            .unwrap_or(false);
+        match (is_pipewire, is_app_stream) {
+            (true, true) => "pipewire-pulse-app".into(),
+            (true, false) => "pipewire-pulse".into(),
+            (false, true) => "pulseaudio-app".into(),
+            (false, false) => "pulseaudio-native".into(),
+        }
+    }
+
+    fn decode_u8_to_mono(bytes: &[u8], channels: usize) -> Vec<f32> {
+        let ch = channels.max(1);
+        let mut out = Vec::with_capacity(bytes.len() / ch);
+        let inv = 1.0_f32 / (ch as f32 * 128.0_f32);
+        for frame in bytes.chunks_exact(ch) {
+            let mut acc = 0.0_f32;
+            for &b in frame {
+                acc += (b as f32) - 128.0_f32;
+            }
+            out.push(acc * inv);
+        }
+        out
+    }
+
+    fn decode_pcm16be_to_mono(bytes: &[u8], channels: usize) -> Vec<f32> {
+        let ch = channels.max(1);
+        let frame_bytes = ch * 2;
+        let mut out = Vec::with_capacity(bytes.len() / frame_bytes);
+        let inv = 1.0_f32 / (ch as f32 * 32768.0_f32);
+        for frame in bytes.chunks_exact(frame_bytes) {
+            let mut acc = 0.0_f32;
+            for c in 0..ch {
+                acc += i16::from_be_bytes([frame[c * 2], frame[c * 2 + 1]]) as f32;
+            }
+            out.push(acc * inv);
+        }
+        out
+    }
+
+    fn decode_f32be_to_mono(bytes: &[u8], channels: usize) -> Vec<f32> {
+        let ch = channels.max(1);
+        let frame_bytes = ch * 4;
+        let mut out = Vec::with_capacity(bytes.len() / frame_bytes);
+        let inv = 1.0_f32 / (ch as f32);
+        for frame in bytes.chunks_exact(frame_bytes) {
+            let mut acc = 0.0_f32;
+            for c in 0..ch {
+                let s = f32::from_be_bytes([
+                    frame[c * 4],
+                    frame[c * 4 + 1],
+                    frame[c * 4 + 2],
+                    frame[c * 4 + 3],
+                ]);
+                acc += if s.is_finite() { s } else { 0.0 };
+            }
+            out.push(acc * inv);
+        }
+        out
+    }
+
+    fn decode_pcm24be_to_mono(bytes: &[u8], channels: usize) -> Vec<f32> {
+        let ch = channels.max(1);
+        let frame_bytes = ch * 3;
+        let mut out = Vec::with_capacity(bytes.len() / frame_bytes);
+        let inv = 1.0_f32 / (ch as f32 * 8_388_608.0_f32);
+        for frame in bytes.chunks_exact(frame_bytes) {
+            let mut acc = 0.0_f32;
+            for c in 0..ch {
+                let b0 = (frame[c * 3] as i32) << 16;
+                let b1 = (frame[c * 3 + 1] as i32) << 8;
+                let b2 = frame[c * 3 + 2] as i32;
+                let sample = ((b0 | b1 | b2) << 8) >> 8;
+                acc += sample as f32;
+            }
+            out.push(acc * inv);
+        }
+        out
+    }
+
+    fn decode_pcm24in32le_to_mono(bytes: &[u8], channels: usize) -> Vec<f32> {
+        let ch = channels.max(1);
+        let frame_bytes = ch * 4;
+        let mut out = Vec::with_capacity(bytes.len() / frame_bytes);
+        let inv = 1.0_f32 / (ch as f32 * 8_388_608.0_f32);
+        for frame in bytes.chunks_exact(frame_bytes) {
+            let mut acc = 0.0_f32;
+            for c in 0..ch {
+                let raw = i32::from_le_bytes([
+                    frame[c * 4],
+                    frame[c * 4 + 1],
+                    frame[c * 4 + 2],
+                    frame[c * 4 + 3],
+                ]);
+                let sample = (raw << 8) >> 8;
+                acc += sample as f32;
+            }
+            out.push(acc * inv);
+        }
+        out
+    }
+
+    fn decode_pcm24in32be_to_mono(bytes: &[u8], channels: usize) -> Vec<f32> {
+        let ch = channels.max(1);
+        let frame_bytes = ch * 4;
+        let mut out = Vec::with_capacity(bytes.len() / frame_bytes);
+        let inv = 1.0_f32 / (ch as f32 * 8_388_608.0_f32);
+        for frame in bytes.chunks_exact(frame_bytes) {
+            let mut acc = 0.0_f32;
+            for c in 0..ch {
+                let raw = i32::from_be_bytes([
+                    frame[c * 4],
+                    frame[c * 4 + 1],
+                    frame[c * 4 + 2],
+                    frame[c * 4 + 3],
+                ]);
+                let sample = (raw << 8) >> 8;
+                acc += sample as f32;
+            }
+            out.push(acc * inv);
+        }
+        out
+    }
+
+    fn decode_pcm32be_to_mono(bytes: &[u8], channels: usize) -> Vec<f32> {
+        let ch = channels.max(1);
+        let frame_bytes = ch * 4;
+        let mut out = Vec::with_capacity(bytes.len() / frame_bytes);
+        let inv = 1.0_f32 / (ch as f32 * 2_147_483_648.0_f32);
+        for frame in bytes.chunks_exact(frame_bytes) {
+            let mut acc = 0.0_f32;
+            for c in 0..ch {
+                acc += i32::from_be_bytes([
+                    frame[c * 4],
+                    frame[c * 4 + 1],
+                    frame[c * 4 + 2],
+                    frame[c * 4 + 3],
+                ]) as f32;
+            }
+            out.push(acc * inv);
+        }
+        out
+    }
+
+    pub(super) fn is_supported_pulse_sample_format(format: SampleFormat) -> bool {
+        matches!(
+            format,
+            SampleFormat::Float32Le
+                | SampleFormat::Float32Be
+                | SampleFormat::S16Le
+                | SampleFormat::S16Be
+                | SampleFormat::S24Le
+                | SampleFormat::S24Be
+                | SampleFormat::S24In32Le
+                | SampleFormat::S24In32Be
+                | SampleFormat::S32Le
+                | SampleFormat::S32Be
+                | SampleFormat::U8
+        )
+    }
+
+    pub(super) fn decode_pulse_pcm_to_mono(
+        bytes: &[u8],
+        channels: usize,
+        format: SampleFormat,
+    ) -> Result<Vec<f32>> {
+        match format {
+            SampleFormat::Float32Le => Ok(decode_f32le_to_mono(bytes, channels)),
+            SampleFormat::Float32Be => Ok(decode_f32be_to_mono(bytes, channels)),
+            SampleFormat::S16Le => Ok(decode_pcm16le_to_mono(bytes, channels)),
+            SampleFormat::S16Be => Ok(decode_pcm16be_to_mono(bytes, channels)),
+            SampleFormat::S24Le => Ok(decode_pcm24le_to_mono(bytes, channels)),
+            SampleFormat::S24Be => Ok(decode_pcm24be_to_mono(bytes, channels)),
+            SampleFormat::S24In32Le => Ok(decode_pcm24in32le_to_mono(bytes, channels)),
+            SampleFormat::S24In32Be => Ok(decode_pcm24in32be_to_mono(bytes, channels)),
+            SampleFormat::S32Le => Ok(decode_pcm32le_to_mono(bytes, channels)),
+            SampleFormat::S32Be => Ok(decode_pcm32be_to_mono(bytes, channels)),
+            SampleFormat::U8 => Ok(decode_u8_to_mono(bytes, channels)),
+            other => bail!("Unsupported PulseAudio sample format: {other:?}"),
+        }
+    }
+
+    pub(super) fn list_sources_on_socket(
+        socket_path: &Path,
+        cookie: &[u8],
+    ) -> Result<Vec<AudioSourceInfo>> {
+        let mut stream = StdUnixStream::connect(socket_path)
+            .with_context(|| format!("Failed to connect to {}", socket_path.display()))?;
+        let timeout = Some(std::time::Duration::from_secs(2));
+        let _ = stream.set_read_timeout(timeout);
+        let _ = stream.set_write_timeout(timeout);
+
+        let mut reader = PulsePacketReader::default();
+        let mut seq = 0_u32;
+
+        let auth_reply: protocol::AuthReply = rpc_reply_sync(
+            &mut stream,
+            &mut reader,
+            &mut seq,
+            &Command::Auth(protocol::AuthParams {
+                version: protocol::MAX_VERSION,
+                supports_shm: false,
+                supports_memfd: false,
+                cookie: cookie.to_vec(),
+            }),
+            protocol::MAX_VERSION,
+        )?;
+        let proto = auth_reply.version.min(protocol::MAX_VERSION);
+
+        let _: protocol::SetClientNameReply = rpc_reply_sync(
+            &mut stream,
+            &mut reader,
+            &mut seq,
+            &Command::SetClientName(build_client_props("Path of Buttplug 2 (devices)")),
+            proto,
+        )?;
+
+        let server_info: protocol::ServerInfo = rpc_reply_sync(
+            &mut stream,
+            &mut reader,
+            &mut seq,
+            &Command::GetServerInfo,
+            proto,
+        )?;
+        let default_sink = server_info.default_sink_name.as_deref().map(cstr_to_string);
+
+        let sources: protocol::SourceInfoList = rpc_reply_sync(
+            &mut stream,
+            &mut reader,
+            &mut seq,
+            &Command::GetSourceInfoList,
+            proto,
+        )?;
+
+        let mut results = Vec::new();
+        for src in sources {
+            let name = cstr_to_string(&src.name);
+            let mon_sink = src.monitor_of_sink_name.as_deref().map(cstr_to_string);
+            let is_monitor = src.monitor_of_sink_index.is_some() || name.ends_with(".monitor");
+            let is_default = default_sink
+                .as_deref()
+                .map(|ds| mon_sink.as_deref() == Some(ds) || format!("{ds}.monitor") == name)
+                .unwrap_or(false);
+            results.push(AudioSourceInfo {
+                id: format!("source:{}", src.index),
+                name,
+                kind: if is_monitor {
+                    "monitor".into()
+                } else {
+                    "input".into()
+                },
+                is_default,
+            });
+        }
+
+        if let Ok(sink_inputs) = rpc_reply_sync::<protocol::SinkInputInfoList>(
+            &mut stream,
+            &mut reader,
+            &mut seq,
+            &Command::GetSinkInputInfoList,
+            proto,
+        ) {
+            for input in sink_inputs {
+                if sink_input_matches(&input, "pathofexile") {
+                    let display = sink_input_display_name(&input);
                     results.push(AudioSourceInfo {
-                        id: cols[0].trim().to_string(),
-                        name,
-                        kind: if is_monitor {
-                            "monitor".into()
-                        } else {
-                            "input".into()
-                        },
-                        is_default,
+                        id: format!("sink-input:{}", input.index),
+                        name: format!("process:{display} (stream {})", input.index),
+                        kind: "poe2-app-stream".into(),
+                        is_default: false,
                     });
                 }
             }
         }
 
-        // Also detect active Path of Exile 2 PipeWire stream nodes if pw-dump is present.
-        for (id, app_name) in find_pipewire_app_streams("pathofexile") {
-            results.push(AudioSourceInfo {
-                id: id.clone(),
-                name: format!("pw-node:{id} ({app_name})"),
-                kind: "poe2-app-stream".into(),
-                is_default: false,
-            });
-        }
-
-        results
+        Ok(results)
     }
 
-    fn find_pipewire_app_streams(query_lower: &str) -> Vec<(String, String)> {
-        let Ok(output) = Command::new("pw-dump").output() else {
-            return Vec::new();
-        };
-        if !output.status.success() {
+    pub(super) fn list_sources_from_candidates(
+        candidates: &[PathBuf],
+        cookie: &[u8],
+    ) -> Result<Vec<AudioSourceInfo>> {
+        let mut last_err = None;
+        for socket_path in candidates {
+            match list_sources_on_socket(socket_path, cookie) {
+                Ok(sources) => return Ok(sources),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        match last_err {
+            Some(err) => Err(err),
+            None => bail!("No PipeWire/PulseAudio native socket found"),
+        }
+    }
+
+    pub fn list_sources() -> Vec<AudioSourceInfo> {
+        let candidates = find_pulse_socket_candidates();
+        if candidates.is_empty() {
             return Vec::new();
         }
-        let Ok(nodes) = serde_json::from_slice::<Vec<serde_json::Value>>(&output.stdout) else {
-            return Vec::new();
-        };
+        let cookie = read_pulse_cookie();
+        list_sources_from_candidates(&candidates, &cookie).unwrap_or_default()
+    }
 
-        let mut matches = Vec::new();
-        for node in nodes {
-            if node.get("type").and_then(|v| v.as_str()) != Some("PipeWire:Interface:Node") {
-                continue;
+    fn resolve_source_for_target(
+        target: &LinuxSourceTarget,
+        default_sink: Option<&str>,
+        sources: &[protocol::SourceInfo],
+    ) -> Result<(Option<u32>, Option<CString>, String)> {
+        match target {
+            LinuxSourceTarget::DefaultMonitor
+            | LinuxSourceTarget::Auto
+            | LinuxSourceTarget::ProcessName(_)
+            | LinuxSourceTarget::SinkInputIndex(_) => {
+                if let Some(ds) = default_sink {
+                    let mon_name = format!("{ds}.monitor");
+                    if let Some(src) = sources.iter().find(|s| {
+                        s.monitor_of_sink_name
+                            .as_deref()
+                            .map(cstr_to_string)
+                            .as_deref()
+                            == Some(ds)
+                            || cstr_to_string(&s.name) == mon_name
+                    }) {
+                        return Ok((Some(src.index), None, cstr_to_string(&src.name)));
+                    }
+                }
+                if let Some(src) = sources.iter().find(|s| {
+                    s.monitor_of_sink_index.is_some()
+                        || cstr_to_string(&s.name).ends_with(".monitor")
+                }) {
+                    return Ok((Some(src.index), None, cstr_to_string(&src.name)));
+                }
+                Ok((
+                    None,
+                    Some(c"@DEFAULT_MONITOR@".to_owned()),
+                    "@DEFAULT_MONITOR@".into(),
+                ))
             }
-            let Some(props) = node.pointer("/info/props") else {
-                continue;
+            LinuxSourceTarget::SourceIndex(idx) => {
+                let label = sources
+                    .iter()
+                    .find(|s| s.index == *idx)
+                    .map(|s| cstr_to_string(&s.name))
+                    .unwrap_or_else(|| format!("source:{idx}"));
+                Ok((Some(*idx), None, label))
+            }
+            LinuxSourceTarget::SourceName(req) => {
+                let req_lower = req.to_lowercase();
+                let req_mon_lower = format!("{req_lower}.monitor");
+
+                // 1. Exact name match
+                if let Some(src) = sources
+                    .iter()
+                    .find(|s| cstr_to_string(&s.name).to_lowercase() == req_lower)
+                {
+                    return Ok((Some(src.index), None, cstr_to_string(&src.name)));
+                }
+                // 2. Exact `<sink>.monitor` match if user passed a sink name
+                if let Some(src) = sources
+                    .iter()
+                    .find(|s| cstr_to_string(&s.name).to_lowercase() == req_mon_lower)
+                {
+                    return Ok((Some(src.index), None, cstr_to_string(&src.name)));
+                }
+                // 3. Substring match on name or description (prefer monitors first)
+                let mut non_monitor_match = None;
+                for src in sources {
+                    let name = cstr_to_string(&src.name);
+                    let desc = src
+                        .description
+                        .as_deref()
+                        .map(cstr_to_string)
+                        .unwrap_or_default();
+                    if name.to_lowercase().contains(&req_lower)
+                        || desc.to_lowercase().contains(&req_lower)
+                    {
+                        let is_mon =
+                            src.monitor_of_sink_index.is_some() || name.ends_with(".monitor");
+                        if is_mon {
+                            return Ok((Some(src.index), None, name));
+                        }
+                        if non_monitor_match.is_none() {
+                            non_monitor_match = Some((src.index, name));
+                        }
+                    }
+                }
+                if let Some((idx, name)) = non_monitor_match {
+                    return Ok((Some(idx), None, name));
+                }
+                bail!(
+                    "No Linux audio source matching '{req}'. Run `pathofbuttplug2 devices` to list available sources."
+                );
+            }
+        }
+    }
+
+    fn build_record_params(
+        preferred_sample_rate: u32,
+        source_index: Option<u32>,
+        source_name: Option<CString>,
+        direct_on_input_index: Option<u32>,
+    ) -> protocol::RecordStreamParams {
+        let rate = preferred_sample_rate.clamp(8_000, 192_000);
+        let channels = 2_u8;
+        let bytes_per_frame = (channels as u32) * 4; // Float32Le stereo = 8 bytes/frame
+        let frag_25ms = (((rate as u64) * 25 / 1000) as u32)
+            .max(256)
+            .saturating_mul(bytes_per_frame);
+
+        let mut props = build_client_props("Path of Buttplug 2");
+        props.set(Prop::MediaName, c"Path of Exile 2 Loot Audio Monitor");
+
+        protocol::RecordStreamParams {
+            sample_spec: protocol::SampleSpec {
+                format: SampleFormat::Float32Le,
+                channels,
+                sample_rate: rate,
+            },
+            channel_map: protocol::ChannelMap::stereo(),
+            source_index,
+            source_name,
+            buffer_attr: protocol::stream::BufferAttr {
+                max_length: u32::MAX,
+                fragment_size: frag_25ms,
+                ..Default::default()
+            },
+            flags: protocol::stream::StreamFlags {
+                adjust_latency: true,
+                // Keep `no_inhibit_auto_suspend: false`: pipewire-pulse delays CreateRecordStreamReply
+                // indefinitely on suspended monitor sinks when `no_inhibit_auto_suspend` is true.
+                no_inhibit_auto_suspend: false,
+                ..Default::default()
+            },
+            direct_on_input_index,
+            cvolume: None,
+            props,
+            formats: Vec::new(),
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PendingQuery {
+        CheckDefaultSink,
+        CheckSinkInputs,
+    }
+
+    pub(super) async fn connect_first_pulse_socket_async(
+        candidates: &[PathBuf],
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Option<(PathBuf, AsyncUnixStream)>> {
+        let mut errors = Vec::new();
+        for socket_path in candidates {
+            if *shutdown.borrow() {
+                return Ok(None);
+            }
+            let connect_fut = AsyncUnixStream::connect(socket_path);
+            tokio::pin!(connect_fut);
+            let stream_res = loop {
+                tokio::select! {
+                    res = &mut connect_fut => break res,
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return Ok(None);
+                        }
+                    }
+                }
             };
-            let media_class = props
-                .get("media.class")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if !media_class.contains("Stream/Output/Audio") {
-                continue;
-            }
-            let app_name = props
-                .get("application.name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let bin_name = props
-                .get("application.process.binary")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let node_name = props
-                .get("node.name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let hay = format!("{app_name} {bin_name} {node_name}").to_lowercase();
-            let normalized = hay.replace([' ', '_', '-'], "");
-            if (hay.contains(query_lower)
-                || normalized.contains(&query_lower.replace([' ', '_', '-'], "")))
-                && let Some(id) = node.get("id").and_then(|v| v.as_u64())
-            {
-                let display = if !app_name.is_empty() {
-                    app_name.to_string()
-                } else {
-                    node_name.to_string()
-                };
-                matches.push((id.to_string(), display));
+            match stream_res {
+                Ok(stream) => return Ok(Some((socket_path.clone(), stream))),
+                Err(err) => {
+                    errors.push(format!("{}: {err}", socket_path.display()));
+                }
             }
         }
-        matches
+        bail!(
+            "Failed to connect to PipeWire/PulseAudio socket ({})",
+            errors.join("; ")
+        )
     }
 
-    fn resolve_target(requested: &str) -> (Option<String>, String) {
-        let req = requested.trim();
-        if req.is_empty() || req.eq_ignore_ascii_case("default") {
-            return (None, "@DEFAULT_MONITOR@".into());
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn run_native_pulse_session_on_socket(
+        socket_path: &Path,
+        cookie: &[u8],
+        requested_source: &str,
+        preferred_sample_rate: u32,
+        tx: &mpsc::Sender<AudioChunk>,
+        status_tx: &watch::Sender<CaptureStatus>,
+        shutdown: &mut watch::Receiver<bool>,
+        failed_sink_inputs: &mut HashSet<u32>,
+    ) -> Result<()> {
+        let Some((_path, stream)) =
+            connect_first_pulse_socket_async(&[socket_path.to_path_buf()], shutdown).await?
+        else {
+            return Ok(());
+        };
+        run_native_pulse_session_on_stream(
+            stream,
+            cookie,
+            requested_source,
+            preferred_sample_rate,
+            tx,
+            status_tx,
+            shutdown,
+            failed_sink_inputs,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_native_pulse_session_on_stream(
+        mut stream: AsyncUnixStream,
+        cookie: &[u8],
+        requested_source: &str,
+        preferred_sample_rate: u32,
+        tx: &mpsc::Sender<AudioChunk>,
+        status_tx: &watch::Sender<CaptureStatus>,
+        shutdown: &mut watch::Receiver<bool>,
+        failed_sink_inputs: &mut HashSet<u32>,
+    ) -> Result<()> {
+        let mut reader = PulsePacketReader::default();
+        let mut seq = 0_u32;
+
+        let Some(auth_reply) = rpc_reply_async::<protocol::AuthReply>(
+            &mut stream,
+            &mut reader,
+            &mut seq,
+            &Command::Auth(protocol::AuthParams {
+                version: protocol::MAX_VERSION,
+                supports_shm: false,
+                supports_memfd: false,
+                cookie: cookie.to_vec(),
+            }),
+            protocol::MAX_VERSION,
+            shutdown,
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        let proto = auth_reply.version.min(protocol::MAX_VERSION);
+
+        if rpc_reply_async::<protocol::SetClientNameReply>(
+            &mut stream,
+            &mut reader,
+            &mut seq,
+            &Command::SetClientName(build_client_props("Path of Buttplug 2")),
+            proto,
+            shutdown,
+        )
+        .await?
+        .is_none()
+        {
+            return Ok(());
         }
-        if req.eq_ignore_ascii_case("auto") {
-            if let Some((node_id, _)) = find_pipewire_app_streams("pathofexile").into_iter().next()
-            {
-                return (Some(node_id), "@DEFAULT_MONITOR@".into());
+
+        let Some(server_info) = rpc_reply_async::<protocol::ServerInfo>(
+            &mut stream,
+            &mut reader,
+            &mut seq,
+            &Command::GetServerInfo,
+            proto,
+            shutdown,
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+
+        let server_name = server_info.server_name.as_deref().map(cstr_to_string);
+        let default_sink_name = server_info.default_sink_name.as_deref().map(cstr_to_string);
+        let target = parse_linux_source_target(requested_source);
+
+        let pending_app_query: Option<String> = match &target {
+            LinuxSourceTarget::Auto => Some("pathofexile".to_string()),
+            LinuxSourceTarget::ProcessName(q) => Some(q.to_lowercase()),
+            _ => None,
+        };
+
+        let mut watched_sink_input: Option<u32> = None;
+        let mut watched_sink_input_corked = false;
+        let mut tracked_default_sink: Option<String> = None;
+        let mut selected_label = String::new();
+        let mut stream_reply: Option<protocol::CreateRecordStreamReply> = None;
+
+        // Attempt per-application stream capture via direct_on_input_index when targeting PoE2 / process / stream ID.
+        match &target {
+            LinuxSourceTarget::SinkInputIndex(idx) => {
+                let params = build_record_params(preferred_sample_rate, None, None, Some(*idx));
+                let Some(reply) = rpc_reply_async::<protocol::CreateRecordStreamReply>(
+                    &mut stream,
+                    &mut reader,
+                    &mut seq,
+                    &Command::CreateRecordStream(params),
+                    proto,
+                    shutdown,
+                )
+                .await
+                .with_context(|| {
+                    format!("Failed to capture Linux audio stream sink-input:{idx}")
+                })?
+                else {
+                    return Ok(());
+                };
+                watched_sink_input = Some(*idx);
+                selected_label = format!("sink-input:{idx}");
+                stream_reply = Some(reply);
             }
-            return (None, "@DEFAULT_MONITOR@".into());
-        }
-        if let Some(proc_query) = strip_prefix_ignore_ascii_case(req, "process:") {
-            let q = proc_query.trim().to_lowercase();
-            if !q.is_empty()
-                && let Some((node_id, _)) = find_pipewire_app_streams(&q).into_iter().next()
-            {
-                return (Some(node_id), "@DEFAULT_MONITOR@".into());
+            LinuxSourceTarget::Auto | LinuxSourceTarget::ProcessName(_) => {
+                if let Some(ref query) = pending_app_query {
+                    match rpc_reply_async::<protocol::SinkInputInfoList>(
+                        &mut stream,
+                        &mut reader,
+                        &mut seq,
+                        &Command::GetSinkInputInfoList,
+                        proto,
+                        shutdown,
+                    )
+                    .await
+                    {
+                        Ok(None) => return Ok(()),
+                        Ok(Some(inputs)) => {
+                            if let Some(matched) =
+                                find_matching_sink_input(&inputs, query, failed_sink_inputs)
+                            {
+                                let idx = matched.index;
+                                let is_corked = matched.corked;
+                                let display = sink_input_display_name(matched);
+                                let params = build_record_params(
+                                    preferred_sample_rate,
+                                    None,
+                                    None,
+                                    Some(idx),
+                                );
+                                match rpc_reply_async::<protocol::CreateRecordStreamReply>(
+                                    &mut stream,
+                                    &mut reader,
+                                    &mut seq,
+                                    &Command::CreateRecordStream(params),
+                                    proto,
+                                    shutdown,
+                                )
+                                .await
+                                {
+                                    Ok(Some(reply)) => {
+                                        watched_sink_input = Some(idx);
+                                        watched_sink_input_corked = is_corked;
+                                        selected_label =
+                                            format!("process:{display} (stream {idx})");
+                                        stream_reply = Some(reply);
+                                    }
+                                    Ok(None) => return Ok(()),
+                                    Err(_) => {
+                                        // Server refused direct_on_input for this stream; remember and fall back cleanly.
+                                        if failed_sink_inputs.len() > 64 {
+                                            failed_sink_inputs.clear();
+                                        }
+                                        failed_sink_inputs.insert(idx);
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
             }
-            return (None, "@DEFAULT_MONITOR@".into());
+            LinuxSourceTarget::DefaultMonitor
+            | LinuxSourceTarget::SourceIndex(_)
+            | LinuxSourceTarget::SourceName(_) => {}
         }
-        if let Some(node_id) = strip_prefix_ignore_ascii_case(req, "pw-node:") {
-            let id = node_id.split_whitespace().next().unwrap_or(node_id).trim();
-            return (Some(id.to_string()), "@DEFAULT_MONITOR@".into());
+
+        // Fall back to (or explicitly attach to) a monitor or input source.
+        let reply = match stream_reply {
+            Some(r) => r,
+            None => {
+                let Some(sources) = rpc_reply_async::<protocol::SourceInfoList>(
+                    &mut stream,
+                    &mut reader,
+                    &mut seq,
+                    &Command::GetSourceInfoList,
+                    proto,
+                    shutdown,
+                )
+                .await?
+                else {
+                    return Ok(());
+                };
+                let (src_idx, src_name, label) =
+                    resolve_source_for_target(&target, default_sink_name.as_deref(), &sources)?;
+                if matches!(
+                    target,
+                    LinuxSourceTarget::DefaultMonitor
+                        | LinuxSourceTarget::Auto
+                        | LinuxSourceTarget::ProcessName(_)
+                ) {
+                    tracked_default_sink = default_sink_name.clone();
+                }
+                selected_label = label;
+                let params = build_record_params(preferred_sample_rate, src_idx, src_name, None);
+                let Some(r) = rpc_reply_async::<protocol::CreateRecordStreamReply>(
+                    &mut stream,
+                    &mut reader,
+                    &mut seq,
+                    &Command::CreateRecordStream(params),
+                    proto,
+                    shutdown,
+                )
+                .await
+                .with_context(|| {
+                    format!("Failed to start native Linux capture on '{selected_label}'")
+                })?
+                else {
+                    return Ok(());
+                };
+                r
+            }
+        };
+
+        let sample_format = reply.sample_spec.format;
+        let sample_rate = reply.sample_spec.sample_rate.max(8_000);
+        let channels = (reply.sample_spec.channels as usize).max(1);
+        let bytes_per_sample = sample_format.bytes_per_sample();
+        if bytes_per_sample == 0 || !is_supported_pulse_sample_format(sample_format) {
+            bail!("PulseAudio negotiated unsupported sample format: {sample_format:?}");
         }
-        (None, req.to_string())
+        let frame_bytes = channels * bytes_per_sample;
+        let stream_channel = reply.channel;
+        let stream_index = reply.stream_index;
+        let backend_label =
+            detect_backend_label(server_name.as_deref(), watched_sink_input.is_some());
+
+        // Subscribe to server and sink-input events for hot default-sink switch and PoE2 stream attach/detach.
+        let sub_mask = protocol::SubscriptionMask::SERVER | protocol::SubscriptionMask::SINK_INPUT;
+        if !rpc_ack_async(
+            &mut stream,
+            &mut reader,
+            &mut seq,
+            &Command::Subscribe(sub_mask),
+            proto,
+            shutdown,
+        )
+        .await?
+        {
+            return Ok(());
+        }
+
+        let _ = status_tx.send(CaptureStatus {
+            active: true,
+            backend: backend_label.clone(),
+            source: selected_label.clone(),
+            sample_rate,
+            last_error: None,
+        });
+
+        let awaiting_process_attach = pending_app_query.is_some()
+            && (watched_sink_input.is_none() || watched_sink_input_corked);
+        let mut pending_pcm = Vec::<u8>::with_capacity(frame_bytes * 2048);
+        let mut read_scratch = [0u8; 8192];
+        let mut last_audio_at = Instant::now();
+        let mut silence_tick = interval(Duration::from_millis(50));
+        silence_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut need_default_check = false;
+        let mut need_sink_input_check = false;
+        let mut last_recheck_sent = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        let mut in_flight: Option<(u32, PendingQuery, Instant)> = None;
+
+        'capture: loop {
+            // Drain every complete packet already buffered before awaiting more bytes.
+            while let Some(pkt) = reader.try_pop()? {
+                if pkt.desc.channel == stream_channel {
+                    if !pkt.payload.is_empty() {
+                        last_audio_at = Instant::now();
+                        pending_pcm.extend_from_slice(&pkt.payload);
+                        let usable = pending_pcm.len() - (pending_pcm.len() % frame_bytes);
+                        if usable > 0 {
+                            let mono = decode_pulse_pcm_to_mono(
+                                &pending_pcm[..usable],
+                                channels,
+                                sample_format,
+                            )?;
+                            pending_pcm.drain(..usable);
+                            let _ = tx.try_send(AudioChunk {
+                                sample_rate,
+                                samples: mono,
+                            });
+                        }
+                    }
+                } else if pkt.desc.channel == u32::MAX {
+                    let mut cursor = Cursor::new(pkt.payload.as_slice());
+                    if let Ok((msg_seq, cmd)) = Command::read_tag_prefixed(&mut cursor, proto) {
+                        match cmd {
+                            Command::RecordStreamKilled(id)
+                                if id == stream_index || id == stream_channel =>
+                            {
+                                break 'capture;
+                            }
+                            Command::RecordStreamMoved(ev)
+                                if ev.stream_index == stream_channel
+                                    || ev.stream_index == stream_index =>
+                            {
+                                let moved_name = cstr_to_string(&ev.device_name);
+                                if !moved_name.is_empty() {
+                                    selected_label = moved_name;
+                                    let _ = status_tx.send(CaptureStatus {
+                                        active: true,
+                                        backend: backend_label.clone(),
+                                        source: selected_label.clone(),
+                                        sample_rate,
+                                        last_error: None,
+                                    });
+                                }
+                            }
+                            Command::SubscribeEvent(ev) => {
+                                if ev.event_facility
+                                    == protocol::SubscriptionEventFacility::SinkInput
+                                    && ev.event_type == protocol::SubscriptionEventType::Removed
+                                    && let Some(removed_idx) = ev.index
+                                {
+                                    failed_sink_inputs.remove(&removed_idx);
+                                    if watched_sink_input == Some(removed_idx) {
+                                        break 'capture;
+                                    }
+                                }
+                                if awaiting_process_attach
+                                    && ev.event_facility
+                                        == protocol::SubscriptionEventFacility::SinkInput
+                                    && matches!(
+                                        ev.event_type,
+                                        protocol::SubscriptionEventType::New
+                                            | protocol::SubscriptionEventType::Changed
+                                    )
+                                {
+                                    need_sink_input_check = true;
+                                }
+                                if tracked_default_sink.is_some()
+                                    && ev.event_facility
+                                        == protocol::SubscriptionEventFacility::Server
+                                    && ev.event_type == protocol::SubscriptionEventType::Changed
+                                {
+                                    need_default_check = true;
+                                }
+                            }
+                            Command::Reply => {
+                                if let Some((expected_seq, kind, _)) = in_flight
+                                    && msg_seq == expected_seq
+                                {
+                                    in_flight = None;
+                                    match kind {
+                                        PendingQuery::CheckDefaultSink => {
+                                            if let Ok(info) = decode_reply_payload::<
+                                                protocol::ServerInfo,
+                                            >(
+                                                &pkt.payload, proto
+                                            ) {
+                                                let cur_default = info
+                                                    .default_sink_name
+                                                    .as_deref()
+                                                    .map(cstr_to_string);
+                                                if cur_default.is_some()
+                                                    && cur_default != tracked_default_sink
+                                                {
+                                                    break 'capture;
+                                                }
+                                            }
+                                        }
+                                        PendingQuery::CheckSinkInputs => {
+                                            if let Some(ref query) = pending_app_query
+                                                && let Ok(inputs) = decode_reply_payload::<
+                                                    protocol::SinkInputInfoList,
+                                                >(
+                                                    &pkt.payload, proto
+                                                )
+                                                && let Some(matched) = find_matching_sink_input(
+                                                    &inputs,
+                                                    query,
+                                                    failed_sink_inputs,
+                                                )
+                                            {
+                                                let should_reattach = match watched_sink_input {
+                                                    None => true,
+                                                    Some(cur_idx) => {
+                                                        watched_sink_input_corked
+                                                            && !matched.corked
+                                                            && matched.index != cur_idx
+                                                    }
+                                                };
+                                                if should_reattach {
+                                                    break 'capture;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Command::Error(_) => {
+                                if let Some((expected_seq, _, _)) = in_flight
+                                    && msg_seq == expected_seq
+                                {
+                                    in_flight = None;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            if *shutdown.borrow() {
+                break 'capture;
+            }
+
+            tokio::select! {
+                read_res = stream.read(&mut read_scratch) => {
+                    let n = read_res.context("PulseAudio socket read failed")?;
+                    if n == 0 {
+                        bail!("PulseAudio server closed the audio stream");
+                    }
+                    reader.push(&read_scratch[..n]);
+                }
+                _ = silence_tick.tick() => {
+                    // Advance DSP virtual clock with silence when sink is idle/suspended so stale partial cues expire.
+                    let elapsed = last_audio_at.elapsed();
+                    if elapsed >= Duration::from_millis(50) {
+                        let clamped_ms = elapsed.as_millis().min(200) as u64;
+                        let silence_len = ((sample_rate as u64 * clamped_ms) / 1000) as usize;
+                        last_audio_at = Instant::now();
+                        if silence_len > 0 {
+                            let _ = tx.try_send(AudioChunk {
+                                sample_rate,
+                                samples: vec![0.0_f32; silence_len],
+                            });
+                        }
+                    }
+
+                    // Expire stuck in-flight queries after 5s so rechecks can never wedge permanently.
+                    if let Some((_, _, sent_at)) = in_flight
+                        && sent_at.elapsed() >= Duration::from_secs(5)
+                    {
+                        in_flight = None;
+                    }
+
+                    // Coalesce subscription rechecks at most every 400ms without blocking incoming audio.
+                    if in_flight.is_none() && last_recheck_sent.elapsed() >= Duration::from_millis(400) {
+                        if need_sink_input_check {
+                            need_sink_input_check = false;
+                            last_recheck_sent = Instant::now();
+                            let qseq = send_cmd_async(
+                                &mut stream,
+                                &mut seq,
+                                &Command::GetSinkInputInfoList,
+                                proto,
+                            )
+                            .await?;
+                            in_flight = Some((qseq, PendingQuery::CheckSinkInputs, Instant::now()));
+                        } else if need_default_check {
+                            need_default_check = false;
+                            last_recheck_sent = Instant::now();
+                            let qseq = send_cmd_async(
+                                &mut stream,
+                                &mut seq,
+                                &Command::GetServerInfo,
+                                proto,
+                            )
+                            .await?;
+                            in_flight = Some((qseq, PendingQuery::CheckDefaultSink, Instant::now()));
+                        }
+                    }
+                }
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
+                        break 'capture;
+                    }
+                }
+            }
+        }
+
+        // Best-effort clean stream teardown so server frees capture node immediately.
+        let _ = tokio::time::timeout(
+            Duration::from_millis(200),
+            send_cmd_async(
+                &mut stream,
+                &mut seq,
+                &Command::DeleteRecordStream(stream_channel),
+                proto,
+            ),
+        )
+        .await;
+
+        Ok(())
     }
 
     pub async fn supervised_capture(
@@ -467,21 +1908,47 @@ mod linux {
         mut shutdown: watch::Receiver<bool>,
     ) {
         let mut backoff_ms = 500_u64;
+        let mut failed_sink_inputs = HashSet::<u32>::new();
+
         loop {
             if *shutdown.borrow() {
                 break;
             }
 
-            let (pw_node, pulse_source) = resolve_target(&requested_source);
-            let res = run_once(
-                pw_node.as_deref(),
-                &pulse_source,
-                sample_rate,
-                &tx,
-                &status_tx,
-                &mut shutdown,
-            )
-            .await;
+            let candidates = find_pulse_socket_candidates();
+            let res = if candidates.is_empty() {
+                let tcp_hint = std::env::var("PULSE_SERVER")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty() && parse_pulse_server_unix_paths(s).is_empty())
+                    .map(|s| {
+                        format!(
+                            " Note: PULSE_SERVER='{s}' does not specify a local Unix socket (only local Unix sockets are supported)."
+                        )
+                    })
+                    .unwrap_or_default();
+                Err(anyhow::anyhow!(
+                    "Could not find PipeWire/PulseAudio native socket (checked PULSE_SERVER, PULSE_RUNTIME_PATH, XDG_RUNTIME_DIR/pulse/native, /run/user/<uid>/pulse/native). Ensure pipewire-pulse or pulseaudio is running.{tcp_hint}"
+                ))
+            } else {
+                match connect_first_pulse_socket_async(&candidates, &mut shutdown).await {
+                    Ok(Some((_socket_path, stream))) => {
+                        let cookie = read_pulse_cookie();
+                        run_native_pulse_session_on_stream(
+                            stream,
+                            &cookie,
+                            &requested_source,
+                            sample_rate,
+                            &tx,
+                            &status_tx,
+                            &mut shutdown,
+                            &mut failed_sink_inputs,
+                        )
+                        .await
+                    }
+                    Ok(None) => Ok(()),
+                    Err(err) => Err(err),
+                }
+            };
 
             if *shutdown.borrow() {
                 break;
@@ -489,13 +1956,13 @@ mod linux {
 
             match res {
                 Ok(()) => {
-                    backoff_ms = 500;
+                    backoff_ms = 250;
                 }
                 Err(err) => {
                     let _ = status_tx.send(CaptureStatus {
                         active: false,
-                        backend: "linux".into(),
-                        source: pw_node.unwrap_or(pulse_source),
+                        backend: "pulse-native".into(),
+                        source: requested_source.clone(),
                         sample_rate,
                         last_error: Some(err.to_string()),
                     });
@@ -513,165 +1980,6 @@ mod linux {
                 }
             }
         }
-    }
-
-    pub(crate) fn build_pw_record_args(
-        target: Option<&str>,
-        sample_rate: u32,
-        channels: usize,
-    ) -> Vec<String> {
-        let mut args = vec![
-            "--raw".into(),
-            "--rate".into(),
-            sample_rate.to_string(),
-            "--channels".into(),
-            channels.to_string(),
-            "--format".into(),
-            "s16".into(),
-            "--latency".into(),
-            "25ms".into(),
-            "-P".into(),
-            "stream.capture.sink=true".into(),
-        ];
-        if let Some(t) = target {
-            let clean = t.trim().strip_suffix(".monitor").unwrap_or(t.trim());
-            if !clean.is_empty() && clean != "@DEFAULT_MONITOR@" {
-                args.push("--target".into());
-                args.push(clean.to_string());
-            }
-        }
-        args.push("-".into());
-        args
-    }
-
-    async fn run_once(
-        pw_node: Option<&str>,
-        pulse_source: &str,
-        sample_rate: u32,
-        tx: &mpsc::Sender<AudioChunk>,
-        status_tx: &watch::Sender<CaptureStatus>,
-        shutdown: &mut watch::Receiver<bool>,
-    ) -> Result<()> {
-        let channels = 2usize;
-        let mut candidates: Vec<(&str, Vec<String>, String)> = Vec::new();
-
-        // If targeting a PipeWire application stream node directly, prefer pw-record with sink capture.
-        if let Some(node_id) = pw_node {
-            candidates.push((
-                "pw-record",
-                build_pw_record_args(Some(node_id), sample_rate, channels),
-                format!("pw-node:{node_id}"),
-            ));
-        }
-
-        candidates.push((
-            "parec",
-            vec![
-                "-d".into(),
-                pulse_source.to_string(),
-                "--format=s16le".into(),
-                "--rate".into(),
-                sample_rate.to_string(),
-                "--channels".into(),
-                channels.to_string(),
-                "--latency-msec=25".into(),
-            ],
-            pulse_source.to_string(),
-        ));
-
-        // Pure PipeWire fallback (when `parec` is unavailable): never pass PulseAudio's
-        // `@DEFAULT_MONITOR@` string to `pw-record`; use `-P stream.capture.sink=true` instead.
-        let pw_fallback_target = if pulse_source == "@DEFAULT_MONITOR@" {
-            None
-        } else {
-            Some(pulse_source)
-        };
-        candidates.push((
-            "pw-record",
-            build_pw_record_args(pw_fallback_target, sample_rate, channels),
-            pulse_source.to_string(),
-        ));
-
-        let mut last_err = String::new();
-        for (cmd, args, label) in candidates {
-            let mut child = match AsyncCommand::new(cmd)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    last_err = format!("{cmd}: {e}");
-                    continue;
-                }
-            };
-
-            let Some(mut stdout) = child.stdout.take() else {
-                last_err = format!("{cmd}: failed to open stdout pipe");
-                continue;
-            };
-
-            let _ = status_tx.send(CaptureStatus {
-                active: true,
-                backend: cmd.to_string(),
-                source: label.clone(),
-                sample_rate,
-                last_error: None,
-            });
-
-            let mut read_buf = [0u8; 4096];
-            let mut pending = Vec::<u8>::with_capacity(8192);
-            let frame_bytes = channels * 2;
-            let mut received_any = false;
-
-            loop {
-                tokio::select! {
-                    read_res = stdout.read(&mut read_buf) => {
-                        match read_res {
-                            Ok(0) => {
-                                let status = child.wait().await.ok();
-                                last_err = format!("{cmd} exited ({status:?})");
-                                break;
-                            }
-                            Ok(n) => {
-                                received_any = true;
-                                pending.extend_from_slice(&read_buf[..n]);
-                                let usable = pending.len() - (pending.len() % frame_bytes);
-                                if usable > 0 {
-                                    let mono = decode_pcm16le_to_mono(&pending[..usable], channels);
-                                    pending.drain(..usable);
-                                    let _ = tx.try_send(AudioChunk {
-                                        sample_rate,
-                                        samples: mono,
-                                    });
-                                }
-                            }
-                            Err(e) => {
-                                last_err = format!("{cmd} read error: {e}");
-                                break;
-                            }
-                        }
-                    }
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() {
-                            let _ = child.kill().await;
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-
-            if received_any {
-                return Err(anyhow::anyhow!(last_err));
-            }
-        }
-
-        bail!(
-            "Could not start Linux audio capture (install `parec` or `pw-record`). Last error: {last_err}"
-        )
     }
 }
 
@@ -1279,18 +2587,1106 @@ mod tests {
         assert!((mono32[0] - 0.5).abs() < 1e-4);
     }
 
+    #[test]
+    fn parses_linux_source_targets_including_devices_output_formats() {
+        assert_eq!(
+            parse_linux_source_target(""),
+            LinuxSourceTarget::DefaultMonitor
+        );
+        assert_eq!(
+            parse_linux_source_target("default"),
+            LinuxSourceTarget::DefaultMonitor
+        );
+        assert_eq!(
+            parse_linux_source_target("@DEFAULT_MONITOR@"),
+            LinuxSourceTarget::DefaultMonitor
+        );
+        assert_eq!(parse_linux_source_target("auto"), LinuxSourceTarget::Auto);
+        assert_eq!(
+            parse_linux_source_target("sink-input:77"),
+            LinuxSourceTarget::SinkInputIndex(77)
+        );
+        assert_eq!(
+            parse_linux_source_target("stream:42"),
+            LinuxSourceTarget::SinkInputIndex(42)
+        );
+        assert_eq!(
+            parse_linux_source_target("pw-node:99 (PathOfExile)"),
+            LinuxSourceTarget::SinkInputIndex(99)
+        );
+        assert_eq!(
+            parse_linux_source_target("source:61"),
+            LinuxSourceTarget::SourceIndex(61)
+        );
+        assert_eq!(
+            parse_linux_source_target("process:PathOfExileSteam.exe (stream 77)"),
+            LinuxSourceTarget::ProcessName("PathOfExileSteam.exe".into())
+        );
+        assert_eq!(
+            parse_linux_source_target("process:"),
+            LinuxSourceTarget::Auto
+        );
+        assert_eq!(
+            parse_linux_source_target("alsa_output.pci.monitor"),
+            LinuxSourceTarget::SourceName("alsa_output.pci.monitor".into())
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
-    fn pw_record_args_use_sink_capture_and_never_pass_default_monitor() {
-        let default_args = linux::build_pw_record_args(None, 48_000, 2);
-        assert!(default_args.contains(&"stream.capture.sink=true".to_string()));
-        assert!(!default_args.iter().any(|a| a.contains("@DEFAULT_MONITOR@")));
-        assert!(!default_args.contains(&"--target".to_string()));
+    fn discovers_pulse_sockets_and_parses_pulse_server_strings() {
+        use std::path::PathBuf;
 
-        let sink_args = linux::build_pw_record_args(Some("alsa_output.pci.monitor"), 48_000, 2);
-        assert!(sink_args.contains(&"stream.capture.sink=true".to_string()));
-        assert!(sink_args.contains(&"alsa_output.pci".to_string()));
-        assert!(!sink_args.iter().any(|a| a.ends_with(".monitor")));
+        let parsed = linux::parse_pulse_server_unix_paths(
+            "{deadbeef}unix:/run/user/1000/pulse/native tcp:127.0.0.1:4713 /tmp/custom.sock",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                PathBuf::from("/run/user/1000/pulse/native"),
+                PathBuf::from("/tmp/custom.sock"),
+            ]
+        );
+
+        let candidates = linux::discover_pulse_socket_candidates(
+            Some("unix:/tmp/env-pulse.sock"),
+            Some("/tmp/pulse-rt"),
+            Some("/run/user/1000"),
+            None,
+            None,
+            Some(1000),
+        );
+        assert_eq!(candidates[0], PathBuf::from("/tmp/env-pulse.sock"));
+        assert!(candidates.contains(&PathBuf::from("/tmp/pulse-rt/native")));
+        assert!(candidates.contains(&PathBuf::from("/tmp/pulse-rt/pulse/native")));
+        assert!(candidates.contains(&PathBuf::from("/run/user/1000/pulse/native")));
+        assert!(candidates.contains(&PathBuf::from("/var/run/pulse/native")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pulse_packet_reader_handles_fragmented_coalesced_and_oversized_packets() {
+        use pulseaudio::protocol;
+
+        let mut wire = Vec::new();
+        protocol::write_memblock(&mut wire, 3, &[1, 2, 3, 4], 0).unwrap();
+        protocol::write_memblock(&mut wire, 3, &[5, 6], 4).unwrap();
+
+        let mut reader = linux::PulsePacketReader::default();
+        // Feed byte-by-byte to prove fragmentation safety.
+        let mut packets = Vec::new();
+        for chunk in wire.chunks(3) {
+            reader.push(chunk);
+            while let Some(pkt) = reader.try_pop().unwrap() {
+                packets.push(pkt);
+            }
+        }
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].desc.channel, 3);
+        assert_eq!(packets[0].payload, vec![1, 2, 3, 4]);
+        assert_eq!(packets[1].payload, vec![5, 6]);
+
+        // Oversized packet descriptor is rejected immediately without allocating.
+        let mut bad = Vec::new();
+        protocol::write_descriptor(
+            &mut bad,
+            &protocol::Descriptor {
+                length: u32::MAX,
+                channel: 0,
+                offset: 0,
+                flags: protocol::DescriptorFlags::empty(),
+            },
+        )
+        .unwrap();
+        reader.push(&bad);
+        assert!(reader.try_pop().is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn decodes_all_pulse_pcm_formats_to_mono() {
+        use pulseaudio::protocol::SampleFormat;
+
+        // U8 stereo: [255 (~+1.0), 128 (0.0)] => ~+0.5
+        let u8_mono = linux::decode_pulse_pcm_to_mono(&[255, 128], 2, SampleFormat::U8).unwrap();
+        assert!((u8_mono[0] - 0.496).abs() < 0.01);
+
+        // S16Be stereo: [+16384, +16384] => +0.5
+        let mut s16be = Vec::new();
+        s16be.extend_from_slice(&16384_i16.to_be_bytes());
+        s16be.extend_from_slice(&16384_i16.to_be_bytes());
+        let s16be_mono = linux::decode_pulse_pcm_to_mono(&s16be, 2, SampleFormat::S16Be).unwrap();
+        assert!((s16be_mono[0] - 0.5).abs() < 1e-4);
+
+        // Float32Be stereo with NaN sanitization: [NaN, 0.8] => +0.4
+        let mut f32be = Vec::new();
+        f32be.extend_from_slice(&f32::NAN.to_be_bytes());
+        f32be.extend_from_slice(&0.8_f32.to_be_bytes());
+        let f32be_mono =
+            linux::decode_pulse_pcm_to_mono(&f32be, 2, SampleFormat::Float32Be).unwrap();
+        assert!((f32be_mono[0] - 0.4).abs() < 1e-5);
+
+        // S24In32Le stereo: [+4194304 (+0.5), +4194304 (+0.5)] => +0.5
+        let mut s24in32 = Vec::new();
+        s24in32.extend_from_slice(&0x0040_0000_i32.to_le_bytes());
+        s24in32.extend_from_slice(&0x0040_0000_i32.to_le_bytes());
+        let s24_mono =
+            linux::decode_pulse_pcm_to_mono(&s24in32, 2, SampleFormat::S24In32Le).unwrap();
+        assert!((s24_mono[0] - 0.5).abs() < 1e-4);
+
+        // S32Be mono: +0.5
+        let s32be = (1_i32 << 30).to_be_bytes();
+        let s32be_mono = linux::decode_pulse_pcm_to_mono(&s32be, 1, SampleFormat::S32Be).unwrap();
+        assert!((s32be_mono[0] - 0.5).abs() < 1e-4);
+
+        assert!(linux::decode_pulse_pcm_to_mono(&[0, 0], 1, SampleFormat::Alaw).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn matches_poe2_sink_inputs_and_prefers_uncorked_streams() {
+        use pulseaudio::protocol::{Prop, Props, SinkInputInfo};
+        use std::collections::HashSet;
+        use std::ffi::CString;
+
+        let mut props_corked = Props::new();
+        props_corked.set(Prop::ApplicationName, c"Path of Exile 2");
+        let corked = SinkInputInfo {
+            index: 10,
+            name: CString::new("FMOD").unwrap(),
+            props: props_corked,
+            corked: true,
+            ..Default::default()
+        };
+
+        let mut props_active = Props::new();
+        props_active.set(Prop::ApplicationProcessBinary, c"PathOfExileSteam.exe");
+        let active = SinkInputInfo {
+            index: 20,
+            name: CString::new("winepulse").unwrap(),
+            props: props_active,
+            corked: false,
+            ..Default::default()
+        };
+
+        let inputs = vec![corked, active];
+        let mut skip = HashSet::new();
+        let picked = linux::find_matching_sink_input(&inputs, "pathofexile", &skip).unwrap();
+        assert_eq!(picked.index, 20);
+        assert_eq!(
+            linux::sink_input_display_name(picked),
+            "PathOfExileSteam.exe"
+        );
+
+        skip.insert(20);
+        let fallback = linux::find_matching_sink_input(&inputs, "pathofexile", &skip).unwrap();
+        assert_eq!(fallback.index, 10);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn mock_pulse_native_server_lists_sources_streams_jackpot_to_dsp_and_handles_reattach() {
+        use crate::config::{AppConfig, default_audible_signature};
+        use crate::dsp::TonePatternDetector;
+        use crate::sounds::render_signature_samples;
+        use pulseaudio::protocol::{self, Command, Prop, Props, SampleFormat};
+        use std::collections::HashSet;
+        use std::ffi::CString;
+        use std::io::Cursor;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tempfile::tempdir;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let dir = tempdir().unwrap();
+        let sock_path = dir.path().join("pulse-native");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let reject_direct_input = Arc::new(AtomicBool::new(true));
+        let reject_flag = reject_direct_input.clone();
+        let saw_delete = Arc::new(AtomicBool::new(false));
+        let saw_delete_srv = saw_delete.clone();
+
+        // Synthesize a real audible jackpot cue as interleaved stereo Float32Le PCM.
+        let jackpot_sig = default_audible_signature("jackpot").unwrap();
+        let mono_cue = render_signature_samples(&jackpot_sig, 48_000, 70, 28, 0.35);
+        let mut stereo_pcm = Vec::with_capacity(mono_cue.len() * 8);
+        for s in mono_cue {
+            stereo_pcm.extend_from_slice(&s.to_le_bytes());
+            stereo_pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        // Pad with 100ms silence so overlapping detector windows flush completely.
+        stereo_pcm.resize(stereo_pcm.len() + 4800 * 8, 0);
+        let pcm_shared = Arc::new(stereo_pcm);
+
+        let server_task = tokio::spawn(async move {
+            for _conn_idx in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let reject_flag = reject_flag.clone();
+                let saw_delete_srv = saw_delete_srv.clone();
+                let pcm_shared = pcm_shared.clone();
+
+                tokio::spawn(async move {
+                    let mut reader = linux::PulsePacketReader::default();
+                    let mut scratch = [0u8; 8192];
+                    let proto = protocol::MAX_VERSION;
+
+                    loop {
+                        let pkt = loop {
+                            if let Ok(Some(p)) = reader.try_pop() {
+                                break p;
+                            }
+                            match sock.read(&mut scratch).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => reader.push(&scratch[..n]),
+                            }
+                        };
+                        if pkt.desc.channel != u32::MAX {
+                            continue;
+                        }
+                        let mut cursor = Cursor::new(pkt.payload.as_slice());
+                        let Ok((seq, cmd)) = Command::read_tag_prefixed(&mut cursor, proto) else {
+                            return;
+                        };
+                        match cmd {
+                            Command::Auth(_) => {
+                                let mut out = Vec::new();
+                                protocol::encode_reply_message(
+                                    &mut out,
+                                    seq,
+                                    &protocol::AuthReply {
+                                        version: proto,
+                                        use_memfd: false,
+                                        use_shm: false,
+                                    },
+                                    proto,
+                                )
+                                .unwrap();
+                                if sock.write_all(&out).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Command::SetClientName(_) => {
+                                let mut out = Vec::new();
+                                protocol::encode_reply_message(
+                                    &mut out,
+                                    seq,
+                                    &protocol::SetClientNameReply { client_id: 1 },
+                                    proto,
+                                )
+                                .unwrap();
+                                if sock.write_all(&out).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Command::GetServerInfo => {
+                                let mut out = Vec::new();
+                                protocol::encode_reply_message(
+                                    &mut out,
+                                    seq,
+                                    &protocol::ServerInfo {
+                                        server_name: Some(
+                                            c"PulseAudio (on PipeWire 1.6.12)".to_owned(),
+                                        ),
+                                        default_sink_name: Some(c"alsa_output.pci".to_owned()),
+                                        default_source_name: Some(c"alsa_input.mic".to_owned()),
+                                        sample_spec: protocol::SampleSpec {
+                                            format: SampleFormat::Float32Le,
+                                            channels: 2,
+                                            sample_rate: 48_000,
+                                        },
+                                        channel_map: protocol::ChannelMap::stereo(),
+                                        ..Default::default()
+                                    },
+                                    proto,
+                                )
+                                .unwrap();
+                                if sock.write_all(&out).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Command::GetSourceInfoList => {
+                                let list: protocol::SourceInfoList = vec![
+                                    protocol::SourceInfo {
+                                        index: 61,
+                                        name: CString::new("alsa_output.pci.monitor").unwrap(),
+                                        description: Some(c"Monitor of PCI Audio".to_owned()),
+                                        monitor_of_sink_index: Some(1),
+                                        monitor_of_sink_name: Some(c"alsa_output.pci".to_owned()),
+                                        sample_spec: protocol::SampleSpec {
+                                            format: SampleFormat::Float32Le,
+                                            channels: 2,
+                                            sample_rate: 48_000,
+                                        },
+                                        channel_map: protocol::ChannelMap::stereo(),
+                                        ..Default::default()
+                                    },
+                                    protocol::SourceInfo {
+                                        index: 62,
+                                        name: CString::new("alsa_input.mic").unwrap(),
+                                        description: Some(c"USB Mic".to_owned()),
+                                        sample_spec: protocol::SampleSpec {
+                                            format: SampleFormat::S16Le,
+                                            channels: 1,
+                                            sample_rate: 48_000,
+                                        },
+                                        channel_map: protocol::ChannelMap::mono(),
+                                        ..Default::default()
+                                    },
+                                ];
+                                let mut out = Vec::new();
+                                protocol::encode_reply_message(&mut out, seq, &list, proto)
+                                    .unwrap();
+                                if sock.write_all(&out).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Command::GetSinkInputInfoList => {
+                                let mut props = Props::new();
+                                props.set(Prop::ApplicationName, c"Path of Exile 2");
+                                props.set(Prop::ApplicationProcessBinary, c"PathOfExileSteam.exe");
+                                let list: protocol::SinkInputInfoList =
+                                    vec![protocol::SinkInputInfo {
+                                        index: 77,
+                                        name: CString::new("FMOD Audio").unwrap(),
+                                        props,
+                                        sample_spec: protocol::SampleSpec {
+                                            format: SampleFormat::Float32Le,
+                                            channels: 2,
+                                            sample_rate: 48_000,
+                                        },
+                                        channel_map: protocol::ChannelMap::stereo(),
+                                        ..Default::default()
+                                    }];
+                                let mut out = Vec::new();
+                                protocol::encode_reply_message(&mut out, seq, &list, proto)
+                                    .unwrap();
+                                if sock.write_all(&out).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Command::CreateRecordStream(params) => {
+                                if params.direct_on_input_index.is_some()
+                                    && reject_flag.load(Ordering::Relaxed)
+                                {
+                                    let mut out = Vec::new();
+                                    protocol::write_error(
+                                        &mut out,
+                                        seq,
+                                        &protocol::PulseError::AccessDenied,
+                                    )
+                                    .unwrap();
+                                    if sock.write_all(&out).await.is_err() {
+                                        return;
+                                    }
+                                    continue;
+                                }
+                                let reply = protocol::CreateRecordStreamReply {
+                                    channel: 5,
+                                    stream_index: 500,
+                                    buffer_attr: params.buffer_attr,
+                                    sample_spec: params.sample_spec,
+                                    channel_map: params.channel_map,
+                                    sink_index: params.source_index.unwrap_or(61),
+                                    sink_name: Some(c"alsa_output.pci.monitor".to_owned()),
+                                    suspended: false,
+                                    stream_latency: 25_000,
+                                    format: protocol::FormatInfo::default(),
+                                };
+                                let mut out = Vec::new();
+                                protocol::encode_reply_message(&mut out, seq, &reply, proto)
+                                    .unwrap();
+                                if sock.write_all(&out).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Command::Subscribe(_) => {
+                                let mut out = Vec::new();
+                                protocol::encode_ack_message(seq, &mut out).unwrap();
+                                if sock.write_all(&out).await.is_err() {
+                                    return;
+                                }
+                                // Stream the synthesized jackpot cue in deliberately odd-sized chunks!
+                                let mut offset = 0u64;
+                                for chunk in pcm_shared.chunks(1003) {
+                                    let mut pkt_bytes = Vec::new();
+                                    protocol::write_memblock(&mut pkt_bytes, 5, chunk, offset)
+                                        .unwrap();
+                                    offset += chunk.len() as u64;
+                                    if sock.write_all(&pkt_bytes).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                // On the first capture session (fallback monitor), kill stream to test reattach!
+                                if reject_flag.load(Ordering::Relaxed) {
+                                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                                    let mut kill = Vec::new();
+                                    protocol::encode_command_message(
+                                        &mut kill,
+                                        u32::MAX,
+                                        &Command::RecordStreamKilled(500),
+                                        proto,
+                                    )
+                                    .unwrap();
+                                    let _ = sock.write_all(&kill).await;
+                                }
+                            }
+                            Command::DeleteRecordStream(_) => {
+                                saw_delete_srv.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        // 1. Verify synchronous source & PoE2 stream listing over the Unix socket.
+        let sock_for_list = sock_path.clone();
+        let listed = tokio::task::spawn_blocking(move || {
+            linux::list_sources_on_socket(&sock_for_list, &[]).unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(listed.len(), 3);
+        assert!(
+            listed
+                .iter()
+                .any(|s| s.name == "alsa_output.pci.monitor" && s.is_default)
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|s| s.name == "alsa_input.mic" && s.kind == "input")
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|s| s.id == "sink-input:77" && s.kind == "poe2-app-stream")
+        );
+
+        // 2. Verify fallback from rejected direct_on_input -> default monitor -> DSP jackpot match -> RecordStreamKilled reattach!
+        let (tx, mut rx) = mpsc::channel(256);
+        let (status_tx, status_rx) = watch::channel(CaptureStatus {
+            active: false,
+            backend: String::new(),
+            source: String::new(),
+            sample_rate: 48_000,
+            last_error: None,
+        });
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let mut failed_inputs = HashSet::new();
+
+        linux::run_native_pulse_session_on_socket(
+            &sock_path,
+            &[],
+            "auto",
+            48_000,
+            &tx,
+            &status_tx,
+            &mut stop_rx,
+            &mut failed_inputs,
+        )
+        .await
+        .unwrap();
+
+        assert!(failed_inputs.contains(&77));
+        assert_eq!(status_rx.borrow().backend, "pipewire-pulse");
+        assert_eq!(status_rx.borrow().source, "alsa_output.pci.monitor");
+
+        let cfg = AppConfig::default();
+        let mut detector = TonePatternDetector::from_config(&cfg, 48_000);
+        let mut matched_tiers = Vec::new();
+        while let Ok(chunk) = rx.try_recv() {
+            for m in detector.push(&chunk.samples) {
+                matched_tiers.push(m.tier);
+            }
+        }
+        assert_eq!(matched_tiers, vec!["jackpot".to_string()]);
+
+        // 3. Verify direct per-app stream capture when server accepts direct_on_input + clean shutdown!
+        reject_direct_input.store(false, Ordering::Relaxed);
+        saw_delete.store(false, Ordering::Relaxed);
+        let (tx2, mut rx2) = mpsc::channel(256);
+        let (status_tx2, mut status_rx2) = watch::channel(CaptureStatus {
+            active: false,
+            backend: String::new(),
+            source: String::new(),
+            sample_rate: 48_000,
+            last_error: None,
+        });
+        let (stop_tx2, mut stop_rx2) = watch::channel(false);
+        let sock2 = sock_path.clone();
+
+        let cap_task = tokio::spawn(async move {
+            let mut empty_failed = HashSet::new();
+            linux::run_native_pulse_session_on_socket(
+                &sock2,
+                &[],
+                "auto",
+                48_000,
+                &tx2,
+                &status_tx2,
+                &mut stop_rx2,
+                &mut empty_failed,
+            )
+            .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), status_rx2.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status_rx2.borrow().backend, "pipewire-pulse-app");
+        assert!(status_rx2.borrow().source.contains("Path of Exile 2"));
+        assert!(status_rx2.borrow().source.contains("stream 77"));
+
+        let first_chunk = tokio::time::timeout(std::time::Duration::from_secs(2), rx2.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!first_chunk.samples.is_empty());
+
+        let _ = stop_tx2.send(true);
+        cap_task.await.unwrap().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(saw_delete.load(Ordering::Relaxed));
+
+        let _ = server_task.await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stale_socket_is_skipped_in_favor_of_next_live_candidate() {
+        use pulseaudio::protocol::{self, Command, SampleFormat};
+        use std::ffi::CString;
+        use std::io::Cursor;
+        use std::os::unix::net::UnixListener as StdUnixListener;
+        use tempfile::tempdir;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let dir = tempdir().unwrap();
+        let stale_path = dir.path().join("stale.sock");
+        // Bind and immediately drop to leave a real dead Unix socket file on disk.
+        {
+            let _dead = StdUnixListener::bind(&stale_path).unwrap();
+        }
+        assert!(stale_path.exists());
+
+        let live_path = dir.path().join("live.sock");
+        let listener = UnixListener::bind(&live_path).unwrap();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut reader = linux::PulsePacketReader::default();
+                    let mut scratch = [0u8; 4096];
+                    let proto = protocol::MAX_VERSION;
+                    loop {
+                        let pkt = loop {
+                            if let Ok(Some(p)) = reader.try_pop() {
+                                break p;
+                            }
+                            match sock.read(&mut scratch).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => reader.push(&scratch[..n]),
+                            }
+                        };
+                        if pkt.desc.channel != u32::MAX {
+                            continue;
+                        }
+                        let mut cursor = Cursor::new(pkt.payload.as_slice());
+                        let Ok((seq, cmd)) = Command::read_tag_prefixed(&mut cursor, proto) else {
+                            return;
+                        };
+                        let mut out = Vec::new();
+                        match cmd {
+                            Command::Auth(_) => {
+                                protocol::encode_reply_message(
+                                    &mut out,
+                                    seq,
+                                    &protocol::AuthReply {
+                                        version: proto,
+                                        use_memfd: false,
+                                        use_shm: false,
+                                    },
+                                    proto,
+                                )
+                                .unwrap();
+                            }
+                            Command::SetClientName(_) => {
+                                protocol::encode_reply_message(
+                                    &mut out,
+                                    seq,
+                                    &protocol::SetClientNameReply { client_id: 1 },
+                                    proto,
+                                )
+                                .unwrap();
+                            }
+                            Command::GetServerInfo => {
+                                protocol::encode_reply_message(
+                                    &mut out,
+                                    seq,
+                                    &protocol::ServerInfo {
+                                        server_name: Some(c"PulseAudio (on PipeWire)".to_owned()),
+                                        default_sink_name: Some(c"alsa_output.main".to_owned()),
+                                        ..Default::default()
+                                    },
+                                    proto,
+                                )
+                                .unwrap();
+                            }
+                            Command::GetSourceInfoList => {
+                                let list: protocol::SourceInfoList = vec![protocol::SourceInfo {
+                                    index: 10,
+                                    name: CString::new("alsa_output.main.monitor").unwrap(),
+                                    monitor_of_sink_index: Some(1),
+                                    monitor_of_sink_name: Some(c"alsa_output.main".to_owned()),
+                                    sample_spec: protocol::SampleSpec {
+                                        format: SampleFormat::Float32Le,
+                                        channels: 2,
+                                        sample_rate: 48_000,
+                                    },
+                                    channel_map: protocol::ChannelMap::stereo(),
+                                    ..Default::default()
+                                }];
+                                protocol::encode_reply_message(&mut out, seq, &list, proto)
+                                    .unwrap();
+                            }
+                            Command::GetSinkInputInfoList => {
+                                let empty: protocol::SinkInputInfoList = vec![];
+                                protocol::encode_reply_message(&mut out, seq, &empty, proto)
+                                    .unwrap();
+                            }
+                            _ => continue,
+                        }
+                        if sock.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let candidates = vec![stale_path.clone(), live_path.clone()];
+        let c_for_list = candidates.clone();
+        let listed = tokio::task::spawn_blocking(move || {
+            linux::list_sources_from_candidates(&c_for_list, &[]).unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "alsa_output.main.monitor");
+        assert!(listed[0].is_default);
+
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let (connected_path, _stream) =
+            linux::connect_first_pulse_socket_async(&candidates, &mut stop_rx)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(connected_path, live_path);
+
+        drop(_stream);
+        let _ = srv.await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn mock_pulse_native_handles_moved_channel_id_default_switch_corked_upgrade_and_bad_format()
+     {
+        use pulseaudio::protocol::{self, Command, Prop, Props, SampleFormat};
+        use std::collections::HashSet;
+        use std::ffi::CString;
+        use std::io::Cursor;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tempfile::tempdir;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let dir = tempdir().unwrap();
+        let sock_path = dir.path().join("pulse-edge.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        // Scenarios:
+        // conn 0: negotiates unsupported SampleFormat::Alaw -> must fail upfront before active=true
+        // conn 1: default monitor, sends RecordStreamMoved using channel ID (0 != stream_index 2740),
+        //         then SubscribeEvent(Server, Changed) with new default sink -> breaks capture cleanly
+        // conn 2: starts with corked PoE2 sink-input #10, then SubscribeEvent(SinkInput, New) adds
+        //         uncorked PoE2 sink-input #20 -> upgrades cleanly
+        let conn_counter = Arc::new(AtomicUsize::new(0));
+        let conn_counter_srv = conn_counter.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_id = conn_counter_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut reader = linux::PulsePacketReader::default();
+                    let mut scratch = [0u8; 4096];
+                    let proto = protocol::MAX_VERSION;
+                    let mut server_info_calls = 0usize;
+                    let mut sink_input_calls = 0usize;
+
+                    loop {
+                        let pkt = loop {
+                            if let Ok(Some(p)) = reader.try_pop() {
+                                break p;
+                            }
+                            match sock.read(&mut scratch).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => reader.push(&scratch[..n]),
+                            }
+                        };
+                        if pkt.desc.channel != u32::MAX {
+                            continue;
+                        }
+                        let mut cursor = Cursor::new(pkt.payload.as_slice());
+                        let Ok((seq, cmd)) = Command::read_tag_prefixed(&mut cursor, proto) else {
+                            return;
+                        };
+                        let mut out = Vec::new();
+                        match cmd {
+                            Command::Auth(_) => {
+                                protocol::encode_reply_message(
+                                    &mut out,
+                                    seq,
+                                    &protocol::AuthReply {
+                                        version: proto,
+                                        use_memfd: false,
+                                        use_shm: false,
+                                    },
+                                    proto,
+                                )
+                                .unwrap();
+                            }
+                            Command::SetClientName(_) => {
+                                protocol::encode_reply_message(
+                                    &mut out,
+                                    seq,
+                                    &protocol::SetClientNameReply { client_id: 1 },
+                                    proto,
+                                )
+                                .unwrap();
+                            }
+                            Command::GetServerInfo => {
+                                server_info_calls += 1;
+                                let sink_name = if conn_id == 1 && server_info_calls >= 2 {
+                                    c"alsa_output.usb_dac".to_owned()
+                                } else {
+                                    c"alsa_output.pci".to_owned()
+                                };
+                                protocol::encode_reply_message(
+                                    &mut out,
+                                    seq,
+                                    &protocol::ServerInfo {
+                                        server_name: Some(c"PulseAudio (on PipeWire)".to_owned()),
+                                        default_sink_name: Some(sink_name),
+                                        ..Default::default()
+                                    },
+                                    proto,
+                                )
+                                .unwrap();
+                            }
+                            Command::GetSourceInfoList => {
+                                let list: protocol::SourceInfoList = vec![protocol::SourceInfo {
+                                    index: 61,
+                                    name: CString::new("alsa_output.pci.monitor").unwrap(),
+                                    monitor_of_sink_index: Some(1),
+                                    monitor_of_sink_name: Some(c"alsa_output.pci".to_owned()),
+                                    sample_spec: protocol::SampleSpec {
+                                        format: SampleFormat::Float32Le,
+                                        channels: 2,
+                                        sample_rate: 48_000,
+                                    },
+                                    channel_map: protocol::ChannelMap::stereo(),
+                                    ..Default::default()
+                                }];
+                                protocol::encode_reply_message(&mut out, seq, &list, proto)
+                                    .unwrap();
+                            }
+                            Command::GetSinkInputInfoList => {
+                                sink_input_calls += 1;
+                                let list: protocol::SinkInputInfoList = if conn_id == 2 {
+                                    let mut p10 = Props::new();
+                                    p10.set(Prop::ApplicationName, c"Path of Exile 2");
+                                    let mut v = vec![protocol::SinkInputInfo {
+                                        index: 10,
+                                        name: CString::new("FMOD").unwrap(),
+                                        props: p10,
+                                        corked: true,
+                                        ..Default::default()
+                                    }];
+                                    if sink_input_calls >= 2 {
+                                        let mut p20 = Props::new();
+                                        p20.set(Prop::ApplicationName, c"Path of Exile 2");
+                                        v.push(protocol::SinkInputInfo {
+                                            index: 20,
+                                            name: CString::new("FMOD Active").unwrap(),
+                                            props: p20,
+                                            corked: false,
+                                            ..Default::default()
+                                        });
+                                    }
+                                    v
+                                } else {
+                                    vec![]
+                                };
+                                protocol::encode_reply_message(&mut out, seq, &list, proto)
+                                    .unwrap();
+                            }
+                            Command::CreateRecordStream(params) => {
+                                let fmt = if conn_id == 0 {
+                                    SampleFormat::Alaw
+                                } else {
+                                    SampleFormat::Float32Le
+                                };
+                                let reply = protocol::CreateRecordStreamReply {
+                                    channel: 0,
+                                    stream_index: 2740,
+                                    buffer_attr: params.buffer_attr,
+                                    sample_spec: protocol::SampleSpec {
+                                        format: fmt,
+                                        channels: 2,
+                                        sample_rate: 48_000,
+                                    },
+                                    channel_map: params.channel_map,
+                                    sink_index: 61,
+                                    sink_name: Some(c"alsa_output.pci.monitor".to_owned()),
+                                    suspended: false,
+                                    stream_latency: 25_000,
+                                    format: protocol::FormatInfo::default(),
+                                };
+                                protocol::encode_reply_message(&mut out, seq, &reply, proto)
+                                    .unwrap();
+                            }
+                            Command::Subscribe(_) => {
+                                protocol::encode_ack_message(seq, &mut out).unwrap();
+                                if sock.write_all(&out).await.is_err() {
+                                    return;
+                                }
+                                out.clear();
+                                if conn_id == 1 {
+                                    // Real PulseAudio/PipeWire sends channel ID (0), NOT global stream_index (2740)!
+                                    let moved = protocol::RecordStreamMovedParams {
+                                        stream_index: 0,
+                                        device_index: 62,
+                                        device_name: c"moved_output.monitor".to_owned(),
+                                        device_suspended: false,
+                                        buffer_attr: Default::default(),
+                                        configured_source_latency: 20_000,
+                                    };
+                                    protocol::encode_command_message(
+                                        &mut out,
+                                        u32::MAX,
+                                        &Command::RecordStreamMoved(moved),
+                                        proto,
+                                    )
+                                    .unwrap();
+                                    let _ = sock.write_all(&out).await;
+                                    out.clear();
+
+                                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                    let ev = protocol::SubscriptionEvent {
+                                        event_facility: protocol::SubscriptionEventFacility::Server,
+                                        event_type: protocol::SubscriptionEventType::Changed,
+                                        index: None,
+                                    };
+                                    protocol::encode_command_message(
+                                        &mut out,
+                                        u32::MAX,
+                                        &Command::SubscribeEvent(ev),
+                                        proto,
+                                    )
+                                    .unwrap();
+                                    let _ = sock.write_all(&out).await;
+                                } else if conn_id == 2 {
+                                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                    let ev = protocol::SubscriptionEvent {
+                                        event_facility:
+                                            protocol::SubscriptionEventFacility::SinkInput,
+                                        event_type: protocol::SubscriptionEventType::New,
+                                        index: Some(20),
+                                    };
+                                    protocol::encode_command_message(
+                                        &mut out,
+                                        u32::MAX,
+                                        &Command::SubscribeEvent(ev),
+                                        proto,
+                                    )
+                                    .unwrap();
+                                    let _ = sock.write_all(&out).await;
+                                }
+                                continue;
+                            }
+                            Command::DeleteRecordStream(_) => return,
+                            _ => continue,
+                        }
+                        if !out.is_empty() && sock.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        // Conn 0: unsupported SampleFormat::Alaw fails immediately before setting active=true.
+        let (tx0, _rx0) = mpsc::channel(16);
+        let (st_tx0, st_rx0) = watch::channel(CaptureStatus {
+            active: false,
+            backend: String::new(),
+            source: String::new(),
+            sample_rate: 48_000,
+            last_error: None,
+        });
+        let (_stop0, mut stop_rx0) = watch::channel(false);
+        let mut failed0 = HashSet::new();
+        let err0 = linux::run_native_pulse_session_on_socket(
+            &sock_path,
+            &[],
+            "default",
+            48_000,
+            &tx0,
+            &st_tx0,
+            &mut stop_rx0,
+            &mut failed0,
+        )
+        .await
+        .unwrap_err();
+        assert!(err0.to_string().contains("unsupported sample format"));
+        assert!(!st_rx0.borrow().active);
+
+        // Conn 1: RecordStreamMoved (channel 0 != stream_index 2740) updates status.source,
+        // and SubscribeEvent(Server, Changed) triggers clean reattach exit.
+        let (tx1, _rx1) = mpsc::channel(16);
+        let (st_tx1, st_rx1) = watch::channel(CaptureStatus {
+            active: false,
+            backend: String::new(),
+            source: String::new(),
+            sample_rate: 48_000,
+            last_error: None,
+        });
+        let (_stop1, mut stop_rx1) = watch::channel(false);
+        let mut failed1 = HashSet::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            linux::run_native_pulse_session_on_socket(
+                &sock_path,
+                &[],
+                "default",
+                48_000,
+                &tx1,
+                &st_tx1,
+                &mut stop_rx1,
+                &mut failed1,
+            ),
+        )
+        .await
+        .expect("default-sink hot-switch should exit within 3s")
+        .unwrap();
+        assert_eq!(st_rx1.borrow().source, "moved_output.monitor");
+
+        // Conn 2: corked PoE2 stream #10 upgrades cleanly when uncorked PoE2 stream #20 appears.
+        let (tx2, _rx2) = mpsc::channel(16);
+        let (st_tx2, st_rx2) = watch::channel(CaptureStatus {
+            active: false,
+            backend: String::new(),
+            source: String::new(),
+            sample_rate: 48_000,
+            last_error: None,
+        });
+        let (_stop2, mut stop_rx2) = watch::channel(false);
+        let mut failed2 = HashSet::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            linux::run_native_pulse_session_on_socket(
+                &sock_path,
+                &[],
+                "auto",
+                48_000,
+                &tx2,
+                &st_tx2,
+                &mut stop_rx2,
+                &mut failed2,
+            ),
+        )
+        .await
+        .expect("corked-to-uncorked upgrade should exit within 3s")
+        .unwrap();
+        assert!(st_rx2.borrow().source.contains("stream 10"));
+
+        let _ = srv.await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires a live local PipeWire/PulseAudio daemon"]
+    async fn live_host_pulse_socket_capture_smoke_test() {
+        let sock = linux::find_pulse_socket().expect("host pulse socket");
+        let cookie = linux::read_pulse_cookie();
+        let sources = linux::list_sources_on_socket(&sock, &cookie).expect("list_sources");
+        assert!(!sources.is_empty(), "expected at least one audio source");
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let (status_tx, mut status_rx) = watch::channel(CaptureStatus {
+            active: false,
+            backend: String::new(),
+            source: String::new(),
+            sample_rate: 48_000,
+            last_error: None,
+        });
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let sock_clone = sock.clone();
+        let cookie_clone = cookie.clone();
+        let task = tokio::spawn(async move {
+            let mut failed = std::collections::HashSet::new();
+            linux::run_native_pulse_session_on_socket(
+                &sock_clone,
+                &cookie_clone,
+                "auto",
+                48_000,
+                &tx,
+                &status_tx,
+                &mut stop_rx,
+                &mut failed,
+            )
+            .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), status_rx.changed())
+            .await
+            .expect("status update within 2s")
+            .unwrap();
+        let st = status_rx.borrow().clone();
+        eprintln!("LIVE STATUS: {st:?}");
+        assert!(st.active);
+        assert!(st.last_error.is_none());
+
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("audio chunk within 2s")
+            .expect("channel open");
+        eprintln!(
+            "LIVE CHUNK: {} samples @ {} Hz",
+            chunk.samples.len(),
+            chunk.sample_rate
+        );
+        assert!(!chunk.samples.is_empty());
+        assert!(chunk.sample_rate >= 8_000);
+
+        let _ = stop_tx.send(true);
+        task.await.unwrap().unwrap();
     }
 
     #[test]

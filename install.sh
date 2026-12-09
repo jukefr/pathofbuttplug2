@@ -2,8 +2,8 @@
 set -eu
 
 REPO="jukefr/pathofbuttplug2"
-APP="poe2-buttplug"
-INSTALL_DIR="${POE2_BUTTPLUG_INSTALL_DIR:-${APP_INSTALL_DIR:-${HOME}/.local/bin}}"
+APP="pathofbuttplug2"
+INSTALL_DIR="${PATHOFBUTTPLUG2_INSTALL_DIR:-${POE2_BUTTPLUG_INSTALL_DIR:-${APP_INSTALL_DIR:-${HOME}/.local/bin}}}"
 
 os="$(uname -s)"
 arch="$(uname -m)"
