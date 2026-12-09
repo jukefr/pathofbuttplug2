@@ -37,14 +37,33 @@ pub struct ParsedLogEvent {
 pub fn discover_client_log_paths() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
 
+    for steam_root in crate::filter::discover_steam_library_roots() {
+        let p = steam_root
+            .join("steamapps")
+            .join("common")
+            .join("Path of Exile 2")
+            .join("logs")
+            .join("Client.txt");
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+        #[cfg(not(windows))]
+        {
+            let proton_log = steam_root.join(
+                "steamapps/compatdata/2694490/pfx/drive_c/users/steamuser/Documents/My Games/Path of Exile 2/logs/Client.txt",
+            );
+            if !candidates.contains(&proton_log) {
+                candidates.push(proton_log);
+            }
+        }
+    }
+
     #[cfg(windows)]
     {
         for root in [
-            PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Path of Exile 2\logs\Client.txt"),
             PathBuf::from(r"C:\Program Files (x86)\Grinding Gear Games\Path of Exile 2\logs\Client.txt"),
             PathBuf::from(r"C:\Program Files\Grinding Gear Games\Path of Exile 2\logs\Client.txt"),
-            PathBuf::from(r"D:\SteamLibrary\steamapps\common\Path of Exile 2\logs\Client.txt"),
-            PathBuf::from(r"E:\SteamLibrary\steamapps\common\Path of Exile 2\logs\Client.txt"),
+            PathBuf::from(r"C:\Program Files\Epic Games\PathOfExile2\logs\Client.txt"),
         ] {
             if !candidates.contains(&root) {
                 candidates.push(root);
@@ -58,24 +77,6 @@ pub fn discover_client_log_paths() -> Vec<PathBuf> {
                 .join("Client.txt");
             if !candidates.contains(&p) {
                 candidates.push(p);
-            }
-        }
-    }
-
-    #[cfg(not(windows))]
-    {
-        if let Some(home) = dirs::home_dir() {
-            for rel in [
-                ".local/share/Steam/steamapps/common/Path of Exile 2/logs/Client.txt",
-                ".steam/steam/steamapps/common/Path of Exile 2/logs/Client.txt",
-                ".steam/root/steamapps/common/Path of Exile 2/logs/Client.txt",
-                ".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Path of Exile 2/logs/Client.txt",
-                ".local/share/Steam/steamapps/compatdata/2694490/pfx/drive_c/users/steamuser/Documents/My Games/Path of Exile 2/logs/Client.txt",
-            ] {
-                let path = home.join(rel);
-                if !candidates.contains(&path) {
-                    candidates.push(path);
-                }
             }
         }
     }
@@ -152,7 +153,7 @@ pub fn parse_client_log_line(line: &str) -> Option<ParsedLogEvent> {
             });
         }
     }
-    if body.starts_with("Player died") {
+    if body.starts_with("Player died") && !body.contains(':') {
         return Some(ParsedLogEvent {
             kind: LogEventKind::Death,
             label: "Player died".to_string(),
@@ -329,6 +330,18 @@ mod tests {
         assert!(
             parse_client_log_line(
                 "2026/12/09 12:05:30 1894200 c42 [INFO Client 4120] @To Friend: You have entered Hideout."
+            )
+            .is_none()
+        );
+        assert!(
+            parse_client_log_line(
+                "2026/12/09 12:05:30 1894200 c42 [INFO Client 4120] Player died: haha local chat spoof"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_client_log_line(
+                "2026/12/09 12:05:30 1894200 c42 [INFO Client 4120] LocalTroll: WitchExile has been slain."
             )
             .is_none()
         );

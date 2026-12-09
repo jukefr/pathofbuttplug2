@@ -28,6 +28,7 @@ struct CompiledColorRule {
 pub struct ScreenColorDetector {
     rules: Vec<CompiledColorRule>,
     previous_counts: BTreeMap<String, usize>,
+    drop_streaks: BTreeMap<String, u8>,
 }
 
 impl ScreenColorDetector {
@@ -48,6 +49,7 @@ impl ScreenColorDetector {
         Self {
             rules,
             previous_counts: BTreeMap::new(),
+            drop_streaks: BTreeMap::new(),
         }
     }
 
@@ -67,17 +69,28 @@ impl ScreenColorDetector {
 
         for compiled in &self.rules {
             let count = count_loot_boxes(w, h, rgb, &compiled.rule);
-            let prev = self
-                .previous_counts
-                .insert(compiled.tier.clone(), count)
-                .unwrap_or(0);
+            let prev = self.previous_counts.get(&compiled.tier).copied().unwrap_or(0);
             if count > prev {
+                self.previous_counts.insert(compiled.tier.clone(), count);
+                self.drop_streaks.insert(compiled.tier.clone(), 0);
                 newly_detected.push(ScreenMatch {
                     tier: compiled.tier.clone(),
                     label: compiled.label.clone(),
                     visible_boxes: count,
                     new_boxes: count - prev,
                 });
+            } else if count == prev {
+                self.drop_streaks.insert(compiled.tier.clone(), 0);
+            } else {
+                // 1-frame occlusion hysteresis: wait 2 consecutive lower frames before dropping
+                // previous_counts so a single-frame spell/tooltip covering a label does not
+                // falsely re-trigger the same item on the ground.
+                let streak = self.drop_streaks.entry(compiled.tier.clone()).or_insert(0);
+                *streak = streak.saturating_add(1);
+                if *streak >= 2 {
+                    self.previous_counts.insert(compiled.tier.clone(), count);
+                    *streak = 0;
+                }
             }
         }
 
@@ -148,24 +161,32 @@ fn count_loot_boxes(w: usize, h: usize, rgb: &[u8], rule: &ScreenColorRule) -> u
                 continue;
             }
 
-            // Verify interior rows below top border contain background pixels (text occupies part
-            // of the middle, so sample near top/bottom inside the label box at several X positions).
-            let inner_y = (y + 3).min(h - 1);
+            // Verify interior rows below top border contain background pixels.
+            // Check both y+2 and y+3 (plus left/right padding) so tall SetFontSize 45 item text
+            // or 2px HiDPI borders never break background verification.
             let sample_xs = [
-                start_x + 3,
+                start_x + 2,
                 start_x + run_w / 4,
                 start_x + run_w / 2,
                 start_x + (run_w * 3) / 4,
-                run_end.saturating_sub(4),
+                run_end.saturating_sub(3),
             ];
-            let bg_hits = sample_xs
-                .iter()
-                .filter(|&&sx| {
-                    let sx = sx.min(w - 1);
-                    let p = &rgb[inner_y * row_stride + sx * 3..inner_y * row_stride + sx * 3 + 3];
-                    color_matches(p, rule.bg_rgb, tol.saturating_add(6))
+            let bg_tol = tol.saturating_add(6);
+            let bg_hits = [2usize, 3usize]
+                .into_iter()
+                .map(|dy| {
+                    let iy = (y + dy).min(h - 1);
+                    sample_xs
+                        .iter()
+                        .filter(|&&sx| {
+                            let sx = sx.min(w - 1);
+                            let p = &rgb[iy * row_stride + sx * 3..iy * row_stride + sx * 3 + 3];
+                            color_matches(p, rule.bg_rgb, bg_tol)
+                        })
+                        .count()
                 })
-                .count();
+                .max()
+                .unwrap_or(0);
             if bg_hits < 3 {
                 continue;
             }
@@ -197,7 +218,7 @@ fn count_loot_boxes(w: usize, h: usize, rgb: &[u8], rule: &ScreenColorRule) -> u
     boxes.len()
 }
 
-/// Capture a single RGB24 desktop frame on Linux (`grim` for Wayland wlroots/Hyprland) or Windows (native GDI).
+/// Capture a single RGB24 desktop frame on Linux (`grim` on Wayland or `import` on X11) or Windows (DPI-aware GDI).
 pub fn capture_screen_rgb24() -> Result<(u32, u32, Vec<u8>)> {
     #[cfg(windows)]
     {
@@ -205,25 +226,114 @@ pub fn capture_screen_rgb24() -> Result<(u32, u32, Vec<u8>)> {
     }
     #[cfg(target_os = "linux")]
     {
-        capture_linux_grim_rgb24()
+        capture_linux_screen_rgb24()
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        bail!("Screen capture is currently supported on Linux (Wayland grim) and Windows (GDI).");
+        bail!("Screen capture is currently supported on Linux (Wayland grim / X11 import) and Windows (GDI).");
     }
 }
 
 #[cfg(target_os = "linux")]
-fn capture_linux_grim_rgb24() -> Result<(u32, u32, Vec<u8>)> {
-    let output = std::process::Command::new("grim")
-        .args(["-t", "ppm", "-"])
-        .output()
-        .context("Failed to execute `grim` for Linux Wayland screen capture. Install `grim` or use audio/log detection.")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("`grim` screen capture failed: {}", stderr.trim());
+fn capture_linux_screen_rgb24() -> Result<(u32, u32, Vec<u8>)> {
+    let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let has_x11 = std::env::var_os("DISPLAY").is_some();
+
+    let candidates: Vec<(&str, &[&str])> = if has_wayland {
+        let mut v: Vec<(&str, &[&str])> = vec![("grim", &["-t", "ppm", "-"])];
+        if has_x11 {
+            v.push(("import", &["-window", "root", "ppm:-"]));
+        }
+        v
+    } else {
+        vec![
+            ("import", &["-window", "root", "ppm:-"]),
+            ("grim", &["-t", "ppm", "-"]),
+        ]
+    };
+
+    let mut errors = Vec::new();
+    for (cmd, args) in candidates {
+        match std::process::Command::new(cmd).args(args).output() {
+            Ok(output) if output.status.success() => return parse_ppm_p6(&output.stdout),
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                errors.push(format!("{cmd}: {}", stderr.trim()));
+            }
+            Err(err) => {
+                errors.push(format!("{cmd}: {err}"));
+            }
+        }
     }
-    parse_ppm_p6(&output.stdout)
+
+    bail!(
+        "Linux screen capture failed (install `grim` for wlroots Wayland or ImageMagick `import` for X11): {}",
+        errors.join("; ")
+    )
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn ensure_windows_dpi_aware() {
+    use std::sync::Once;
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetProcessDPIAware;
+
+    static DPI_INIT: Once = Once::new();
+    DPI_INIT.call_once(|| unsafe {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            let _ = SetProcessDPIAware();
+        }
+    });
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn resolve_windows_capture_rect() -> Result<(i32, i32, i32, i32)> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetSystemMetrics, GetWindowRect, IsIconic, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+        SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
+
+    unsafe {
+        // Prefer capturing Path of Exile 2's exact window bounds (works on secondary monitors & scans faster).
+        let title: Vec<u16> = "Path of Exile 2\0".encode_utf16().collect();
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if !hwnd.is_null() && IsIconic(hwnd) == 0 {
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut rect) != 0 {
+                let w = rect.right - rect.left;
+                let h = rect.bottom - rect.top;
+                if w >= 320 && h >= 200 {
+                    return Ok((rect.left, rect.top, w, h));
+                }
+            }
+        }
+
+        // Fall back to virtual desktop (multi-monitor) or primary monitor physical dimensions.
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if vw > 0 && vh > 0 {
+            return Ok((vx, vy, vw, vh));
+        }
+
+        let width = GetSystemMetrics(SM_CXSCREEN);
+        let height = GetSystemMetrics(SM_CYSCREEN);
+        if width <= 0 || height <= 0 {
+            bail!("Windows GetSystemMetrics returned invalid screen dimensions {width}x{height}");
+        }
+        Ok((0, 0, width, height))
+    }
 }
 
 #[cfg(windows)]
@@ -233,16 +343,11 @@ fn capture_windows_gdi_rgb24() -> Result<(u32, u32, Vec<u8>)> {
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
         DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
-    };
+
+    ensure_windows_dpi_aware();
+    let (origin_x, origin_y, width, height) = resolve_windows_capture_rect()?;
 
     unsafe {
-        let width = GetSystemMetrics(SM_CXSCREEN);
-        let height = GetSystemMetrics(SM_CYSCREEN);
-        if width <= 0 || height <= 0 {
-            bail!("Windows GetSystemMetrics returned invalid screen dimensions {width}x{height}");
-        }
         let w = width as u32;
         let h = height as u32;
 
@@ -263,7 +368,7 @@ fn capture_windows_gdi_rgb24() -> Result<(u32, u32, Vec<u8>)> {
         }
 
         let old_obj = SelectObject(mem_dc, bitmap.cast());
-        let blt_ok = BitBlt(mem_dc, 0, 0, width, height, screen_dc, 0, 0, SRCCOPY);
+        let blt_ok = BitBlt(mem_dc, 0, 0, width, height, screen_dc, origin_x, origin_y, SRCCOPY);
 
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -440,6 +545,51 @@ mod tests {
         assert_eq!(m3.len(), 1);
         assert_eq!(m3[0].visible_boxes, 2);
         assert_eq!(m3[0].new_boxes, 1);
+    }
+
+    #[test]
+    fn ignores_single_frame_occlusion_flicker_and_detects_tall_font_label() {
+        let cfg = AppConfig::default();
+        let mut detector = ScreenColorDetector::from_config(&cfg);
+        let jackpot = cfg.tiers["jackpot"].screen_color.as_ref().unwrap();
+
+        let (w, h) = (320usize, 200usize);
+        let empty = vec![20u8; w * h * 3];
+        let mut with_box = empty.clone();
+        draw_box(
+            &mut with_box,
+            w,
+            60,
+            40,
+            100,
+            26,
+            jackpot.border_rgb,
+            jackpot.bg_rgb,
+        );
+        // Simulate tall SetFontSize 45 red text starting at row y+3 across the middle of the box.
+        for x in 72..148 {
+            let idx = ((40 + 3) * w + x) * 3;
+            with_box[idx..idx + 3].copy_from_slice(&[200, 10, 10]);
+        }
+
+        // Frame 1: tall-font box detected cleanly via y+2 padding row.
+        assert_eq!(detector.inspect_rgb24(w as u32, h as u32, &with_box).len(), 1);
+
+        // Frame 2: monster spell occludes box for 1 single frame -> count drops to 0.
+        assert!(detector.inspect_rgb24(w as u32, h as u32, &empty).is_empty());
+
+        // Frame 3: box reappears immediately -> must NOT re-trigger due to 1-frame hysteresis!
+        assert!(
+            detector.inspect_rgb24(w as u32, h as u32, &with_box).is_empty(),
+            "1-frame occlusion must not falsely re-trigger same unpicked label"
+        );
+
+        // Frames 4 & 5: player actually picks up the item (gone for 2 consecutive frames).
+        assert!(detector.inspect_rgb24(w as u32, h as u32, &empty).is_empty());
+        assert!(detector.inspect_rgb24(w as u32, h as u32, &empty).is_empty());
+
+        // Frame 6: a genuinely new jackpot drops -> triggers cleanly!
+        assert_eq!(detector.inspect_rgb24(w as u32, h as u32, &with_box).len(), 1);
     }
 
     #[test]

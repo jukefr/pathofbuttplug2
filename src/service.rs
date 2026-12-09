@@ -71,6 +71,7 @@ struct InnerState {
     state: LootHapticsState,
     active: Option<ActivePlayback>,
     next_playback_id: u64,
+    stop_generation: u64,
     history: VecDeque<HistoryEntry>,
 }
 
@@ -102,6 +103,7 @@ impl LootHapticsService {
                 state: LootHapticsState::default(),
                 active: None,
                 next_playback_id: 1,
+                stop_generation: 0,
                 history: VecDeque::with_capacity(MAX_HISTORY_EVENTS),
             }),
             playback_lock: Mutex::new(()),
@@ -140,6 +142,7 @@ impl LootHapticsService {
     pub async fn emergency_stop(&self) -> anyhow::Result<()> {
         {
             let mut inner = self.inner.lock().await;
+            inner.stop_generation = inner.stop_generation.wrapping_add(1);
             if let Some(active) = inner.active.take() {
                 let _ = active.cancel_tx.send(true);
             }
@@ -180,7 +183,7 @@ impl LootHapticsService {
             .unwrap_or_else(|| profile.label.clone());
 
         let now_ms = (self.clock)();
-        let (playback_id, cancel_rx, preempted) = {
+        let (playback_id, cancel_rx, preempted, start_stop_gen) = {
             let mut inner = self.inner.lock().await;
 
             // Check cooldown before modifying active state.
@@ -243,11 +246,40 @@ impl LootHapticsService {
                     let _ = active.cancel_tx.send(true);
                     preempted = true;
                     inner.state.preempted_events += 1;
+                } else {
+                    // Reject without disturbing the active playback or dropping its cancel channel!
+                    let reason = if !safety.preempt_higher_priority {
+                        format!("Tier {} is already active (preemption disabled)", active.tier)
+                    } else {
+                        format!("Higher-priority tier {} is already active", active.tier)
+                    };
+                    Self::push_history(
+                        &mut inner,
+                        &self.event_tx,
+                        HistoryEntry {
+                            timestamp: Utc::now(),
+                            tier: tier_key.clone(),
+                            label: label.clone(),
+                            source: source.clone(),
+                            accepted: false,
+                            preempted: false,
+                            confidence: event.confidence,
+                            reason: Some(reason.clone()),
+                        },
+                    );
+                    inner.state.rejected_events += 1;
+                    return TriggerResult {
+                        accepted: false,
+                        reason: Some(reason),
+                        profile: Some(profile),
+                        preempted: false,
+                    };
                 }
             }
 
             let id = inner.next_playback_id;
             inner.next_playback_id += 1;
+            let start_stop_gen = inner.stop_generation;
             let (cancel_tx, cancel_rx) = watch::channel(false);
             inner.active = Some(ActivePlayback {
                 id,
@@ -256,7 +288,7 @@ impl LootHapticsService {
                 cancel_tx,
             });
             inner.state.active_tier = Some(tier_key.clone());
-            (id, cancel_rx, preempted)
+            (id, cancel_rx, preempted, start_stop_gen)
         };
 
         // Scale and safety-clamp every haptic step.
@@ -274,14 +306,20 @@ impl LootHapticsService {
         // Serialize device writes (if preempted, previous play_pattern exits immediately and drops lock).
         let _play_guard = self.playback_lock.lock().await;
 
-        let result = if !self.bridge.connected().await {
-            if let Err(err) = self.bridge.connect().await {
-                Err(err)
+        let mut started_playback = false;
+        let result = if *cancel_rx.borrow() {
+            Ok(false)
+        } else {
+            started_playback = true;
+            if !self.bridge.connected().await {
+                if let Err(err) = self.bridge.connect().await {
+                    Err(err)
+                } else {
+                    self.bridge.play_pattern(&scaled_steps, cancel_rx).await
+                }
             } else {
                 self.bridge.play_pattern(&scaled_steps, cancel_rx).await
             }
-        } else {
-            self.bridge.play_pattern(&scaled_steps, cancel_rx).await
         };
 
         let mut inner = self.inner.lock().await;
@@ -294,9 +332,39 @@ impl LootHapticsService {
             inner.active = None;
             inner.state.active_tier = None;
         }
+        let emergency_stopped = inner.stop_generation != start_stop_gen;
 
         match result {
-            Ok(_completed_without_cancel) => {
+            Ok(false) if emergency_stopped || !started_playback => {
+                // Emergency-stopped or preempted before starting: do NOT consume cooldown.
+                let reason = if emergency_stopped {
+                    "Cancelled by emergency stop".to_string()
+                } else {
+                    "Preempted before playback started".to_string()
+                };
+                inner.state.rejected_events += 1;
+                Self::push_history(
+                    &mut inner,
+                    &self.event_tx,
+                    HistoryEntry {
+                        timestamp: Utc::now(),
+                        tier: tier_key,
+                        label,
+                        source,
+                        accepted: false,
+                        preempted,
+                        confidence: event.confidence,
+                        reason: Some(reason.clone()),
+                    },
+                );
+                TriggerResult {
+                    accepted: false,
+                    reason: Some(reason),
+                    profile: Some(profile),
+                    preempted,
+                }
+            }
+            Ok(_completed_or_preempted_midway) => {
                 let completed_ms = (self.clock)();
                 inner.last_triggered_ms.insert(tier_key.clone(), completed_ms);
                 inner.state.last_tier = Some(tier_key.clone());
@@ -581,5 +649,101 @@ mod tests {
         assert!(jackpot.accepted);
         assert!(jackpot.preempted);
         assert_eq!(service.state().await.preempted_events, 1);
+    }
+
+    #[tokio::test]
+    async fn lower_priority_tier_does_not_interrupt_higher_priority_playback() {
+        let bridge = Arc::new(MockBridge::new(true, false, 280));
+        let service = Arc::new(LootHapticsService::new(bridge.clone(), AppConfig::default()));
+
+        let svc1 = service.clone();
+        let started = tokio::time::Instant::now();
+        let jackpot_task = tokio::spawn(async move {
+            svc1.trigger(LootEvent {
+                tier: "jackpot".into(),
+                label: Some("Divine Orb".into()),
+                source: Some("audio".into()),
+                confidence: None,
+            })
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let trash_res = service
+            .trigger(LootEvent {
+                tier: "trash".into(),
+                label: None,
+                source: Some("audio".into()),
+                confidence: None,
+            })
+            .await;
+
+        assert!(!trash_res.accepted, "trash must be rejected while jackpot is active");
+        assert!(trash_res.reason.unwrap().contains("Higher-priority"));
+
+        let jackpot_res = jackpot_task.await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(jackpot_res.accepted);
+        assert!(
+            elapsed >= Duration::from_millis(240),
+            "jackpot must NOT be cut short by trash (elapsed: {elapsed:?})"
+        );
+        assert_eq!(bridge.recorded.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn preemption_disabled_protects_active_pattern_and_emergency_stop_preserves_cooldown() {
+        let now = Arc::new(AtomicI64::new(50_000));
+        let clock_ref = now.clone();
+        let bridge = Arc::new(MockBridge::new(true, false, 300));
+        let mut cfg = AppConfig::default();
+        cfg.safety.preempt_higher_priority = false;
+        let service = Arc::new(LootHapticsService::with_clock(
+            bridge.clone(),
+            cfg,
+            Arc::new(move || clock_ref.load(Ordering::Relaxed)),
+        ));
+
+        let svc1 = service.clone();
+        let trash_task = tokio::spawn(async move {
+            svc1.trigger(LootEvent {
+                tier: "trash".into(),
+                label: None,
+                source: Some("audio".into()),
+                confidence: None,
+            })
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let blocked = service
+            .trigger(LootEvent {
+                tier: "jackpot".into(),
+                label: None,
+                source: Some("audio".into()),
+                confidence: None,
+            })
+            .await;
+        assert!(!blocked.accepted);
+        assert!(blocked.reason.unwrap().contains("preemption disabled"));
+
+        // Emergency stop must cancel trash immediately without consuming trash cooldown.
+        service.emergency_stop().await.unwrap();
+        let trash_res = trash_task.await.unwrap();
+        assert!(!trash_res.accepted);
+        assert!(trash_res.reason.unwrap().contains("emergency stop"));
+
+        // Immediate retry of trash at exact same timestamp must succeed (cooldown not consumed).
+        let retry = service
+            .trigger(LootEvent {
+                tier: "trash".into(),
+                label: None,
+                source: Some("cli".into()),
+                confidence: None,
+            })
+            .await;
+        assert!(retry.accepted);
     }
 }

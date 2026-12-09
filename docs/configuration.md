@@ -83,7 +83,7 @@ Running `poe2-buttplug` in an interactive terminal opens the fullscreen dashboar
 | `1` through `6` | Test tiers `trash` through `jackpot` |
 | `Space` or `x` | Emergency stop all connected devices |
 | `r` | Reconnect to Intiface Central |
-| `Ctrl+,`, `Alt+,`, or `F2` | Open Settings modal with live theme preview (`s` saves atomically, `Esc` rolls back) |
+| `Ctrl+,`, `Alt+,`, or `F2` | Open Settings modal with live theme preview (`s` saves atomically and hot-reloads detectors live, `Esc` rolls back) |
 | `Ctrl+U` | Open update confirmation modal when a newer GitHub release is found |
 | `Up`/`Down`, `PageUp`/`PageDown`, mouse wheel | Scroll event history without yanking back to bottom on new events |
 | `q` or `Ctrl+C` | Stop all devices and exit cleanly |

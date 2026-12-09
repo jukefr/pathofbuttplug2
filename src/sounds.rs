@@ -273,12 +273,6 @@ pub fn decode_audio_to_mono_f32(path: &Path) -> Result<(u32, Vec<f32>)> {
         .codec_params
         .sample_rate
         .context("Audio track missing sample rate")?;
-    let channels = track
-        .codec_params
-        .channels
-        .map(|c| c.count())
-        .unwrap_or(1)
-        .max(1);
 
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
@@ -309,7 +303,7 @@ pub fn decode_audio_to_mono_f32(path: &Path) -> Result<(u32, Vec<f32>)> {
         };
 
         let spec = *decoded.spec();
-        let ch = spec.channels.count().max(channels);
+        let ch = spec.channels.count().max(1);
         let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
         buf.copy_interleaved_ref(decoded);
         let interleaved = buf.samples();
@@ -378,13 +372,21 @@ pub fn embed_watermark(
     let (src_sr, raw_mono) = decode_audio_to_mono_f32(input_path)?;
     let mut host = resample_linear(&raw_mono, src_sr, target_sr);
 
-    let cue = render_signature_samples(&sig, target_sr, 68, 28, watermark_amplitude.clamp(0.05, 0.6));
+    let wm_amp = watermark_amplitude.clamp(0.05, 0.6);
+    let cue = render_signature_samples(&sig, target_sr, 68, 28, wm_amp);
     if host.len() < cue.len() {
         host.resize(cue.len(), 0.0);
     }
 
-    // Gently headroom-scale host audio slightly so adding the cue never hard-clips.
-    let host_scale = 0.82_f32;
+    // Headroom-scale host audio based on its actual peak so adding the watermark never hard-clips
+    // (hard clipping creates intermodulation distortion that degrades ultrasonic SNR).
+    let host_peak = host.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+    let max_host_room = (0.96 - wm_amp).max(0.2);
+    let host_scale = if host_peak > max_host_room {
+        max_host_room / host_peak
+    } else {
+        0.85_f32
+    };
     for (i, sample) in host.iter_mut().enumerate() {
         let wm = cue.get(i).copied().unwrap_or(0.0);
         *sample = (*sample * host_scale + wm).clamp(-0.99, 0.99);

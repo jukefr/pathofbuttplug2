@@ -32,9 +32,9 @@ poe2-buttplug completions bash                     # also zsh, fish, powershell
    ```bash
    poe2-buttplug embed --input DivineOrb.mp3 --tier jackpot --output 6jackpot.wav
    ```
-2. Generate a starter `.filter` file (or copy its `CustomAlertSound` lines into your existing `.filter`):
+2. Generate a starter `.filter` file (automatically pointing to `pob2/*.wav` to match `sounds --install-poe2`), or copy its `CustomAlertSound` lines into your existing `.filter`:
    ```bash
-   poe2-buttplug filter --mode audio --sound-subdir pob2 --install-poe2
+   poe2-buttplug filter --mode audio --install-poe2
    ```
 3. Verify offline before entering a map:
    ```bash
@@ -51,6 +51,6 @@ When running `serve` or `run` (unless `--no-http` is set), `poe2-buttplug` liste
 - `GET /status`: Active config, Intiface connection and device status, and trigger counters.
 - `GET /config`: Active configuration JSON.
 - `GET /events`: Recent trigger history (up to 200 entries).
-- `POST /event`: Trigger a tier with `{"tier": "rare", "label": "Waystone", "source": "http"}`. Returns `202` when accepted, `429` when cooling down or active, `422` for unknown tiers, and `503` when Intiface has no device ready.
+- `POST /event`: Trigger a tier with `{"tier": "rare", "label": "Waystone", "source": "http"}`. Returns `202` when accepted, `409` if cancelled by emergency stop, `429` when cooling down or another tier is active, `422` for unknown tiers, and `503` when Intiface has no device ready.
 - `POST /stop`: Emergency stop all connected devices immediately.
 - `POST /intiface/connect` and `POST /intiface/disconnect`: Manage the Intiface WebSocket connection.

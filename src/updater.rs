@@ -24,6 +24,8 @@ pub struct UpdateInfo {
 struct GhRelease {
     tag_name: String,
     draft: bool,
+    #[serde(default)]
+    prerelease: bool,
     body: Option<String>,
     assets: Vec<GhAsset>,
 }
@@ -89,6 +91,15 @@ pub async fn check_for_update() -> Result<Option<UpdateInfo>> {
         .await?;
 
     let current = current_version();
+    Ok(select_best_release(releases, &current, &suffixes))
+}
+
+fn select_best_release(
+    releases: Vec<GhRelease>,
+    current: &Version,
+    suffixes: &[&str],
+) -> Option<UpdateInfo> {
+    let allow_prerelease = !current.pre.is_empty();
     let mut best: Option<UpdateInfo> = None;
 
     for rel in releases {
@@ -98,11 +109,14 @@ pub async fn check_for_update() -> Result<Option<UpdateInfo>> {
         let Ok(ver) = parse_tag_version(&rel.tag_name) else {
             continue;
         };
-        if ver <= current {
+        if (rel.prerelease || !ver.pre.is_empty()) && !allow_prerelease {
+            continue;
+        }
+        if &ver <= current {
             continue;
         }
 
-        let Some(asset) = pick_asset(&rel.assets, &suffixes) else {
+        let Some(asset) = pick_asset(&rel.assets, suffixes) else {
             continue;
         };
         let Some(sums) = rel
@@ -130,7 +144,30 @@ pub async fn check_for_update() -> Result<Option<UpdateInfo>> {
         }
     }
 
-    Ok(best)
+    best
+}
+
+/// Best-effort cleanup of stale Windows `.poe2-buttplug.old.*` rename-aside backups from prior updates.
+pub fn cleanup_old_update_backups() {
+    #[cfg(windows)]
+    {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let Some(parent) = exe.parent() else {
+            return;
+        };
+        let prefix = format!(".{APP_BIN_NAME}.old.");
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && name.starts_with(&prefix)
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
 }
 
 pub async fn install_update(info: &UpdateInfo) -> Result<PathBuf> {
@@ -261,6 +298,9 @@ fn extract_binary_from_tar_gz(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut archive = tar::Archive::new(gz);
     for entry in archive.entries()? {
         let mut entry = entry?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
         let path = entry.path()?;
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if name == APP_BIN_NAME {
@@ -278,6 +318,9 @@ fn extract_binary_from_zip(bytes: &[u8]) -> Result<Vec<u8>> {
     let expected = format!("{APP_BIN_NAME}.exe");
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
+        if file.is_dir() {
+            continue;
+        }
         let raw_name = file.name()?;
         let name = Path::new(raw_name.as_ref())
             .file_name()
@@ -397,5 +440,60 @@ mod tests {
         for b in bullets {
             assert!(b.chars().count() <= 48);
         }
+    }
+
+    #[test]
+    fn skips_prereleases_for_stable_users_and_allows_them_on_prerelease_builds() {
+        let make_rel = |tag: &str, prerelease: bool| GhRelease {
+            tag_name: tag.into(),
+            draft: false,
+            prerelease,
+            body: Some("- test".into()),
+            assets: vec![
+                GhAsset {
+                    name: format!("poe2-buttplug-{tag}-x86_64-unknown-linux-musl.tar.gz"),
+                    browser_download_url: "https://example.invalid/bin.tar.gz".into(),
+                },
+                GhAsset {
+                    name: "SHA256SUMS.txt".into(),
+                    browser_download_url: "https://example.invalid/SHA256SUMS.txt".into(),
+                },
+            ],
+        };
+        let suffixes = &["x86_64-unknown-linux-musl.tar.gz"];
+
+        // Stable user on 0.2.0 must NOT be upgraded to 0.3.0-alpha.1!
+        let picked = select_best_release(
+            vec![make_rel("v0.3.0-alpha.1", true), make_rel("v0.2.1", false)],
+            &Version::parse("0.2.0").unwrap(),
+            suffixes,
+        )
+        .unwrap();
+        assert_eq!(picked.latest_tag, "v0.2.1");
+
+        // Prerelease user on 0.3.0-alpha.1 CAN upgrade to 0.3.0-alpha.2!
+        let picked_pre = select_best_release(
+            vec![make_rel("v0.3.0-alpha.2", true)],
+            &Version::parse("0.3.0-alpha.1").unwrap(),
+            suffixes,
+        )
+        .unwrap();
+        assert_eq!(picked_pre.latest_tag, "v0.3.0-alpha.2");
+    }
+
+    #[test]
+    fn extracts_windows_exe_from_zip_even_with_directory_entry_named_like_app() {
+        use std::io::Write;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.add_directory("poe2-buttplug/", opts).unwrap();
+            zw.start_file("poe2-buttplug/poe2-buttplug.exe", opts).unwrap();
+            zw.write_all(b"MZfake-pe-binary").unwrap();
+            zw.finish().unwrap();
+        }
+        let extracted = extract_binary_from_zip(cursor.get_ref()).unwrap();
+        assert_eq!(extracted, b"MZfake-pe-binary");
     }
 }

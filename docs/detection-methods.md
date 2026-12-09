@@ -30,7 +30,7 @@ Older single-tone scripts missed drops or misfired during loud combat because th
 
 If you do not want to hear extra chimes, you have two options:
 
-1. Generate lossless ultrasonic `.wav` cues (`16.3 kHz` to `19.0 kHz`) with `poe2-buttplug sounds --mode ultrasonic`. Because PoE2 plays uncompressed `.wav` files directly without MP3 low-pass filtering, those frequencies stay intact and sit above normal game SFX while remaining nearly silent to most adult ears.
+1. Generate lossless ultrasonic `.wav` cues (`16.3 kHz` to `19.0 kHz`) with `poe2-buttplug sounds --mode ultrasonic`. Because PoE2 plays uncompressed `.wav` files directly without MP3 low-pass filtering, those frequencies stay intact on wired audio devices and USB DACs while sitting above normal game SFX (note: some Bluetooth A2DP headsets roll off frequencies above ~15-16 kHz, in which case `audible` mode is recommended).
 2. Keep your existing NeverSink or FilterBlade drop sounds and embed an ultrasonic watermark directly into them with `poe2-buttplug embed --input DivineOrb.mp3 --tier jackpot --output 6jackpot.wav`. Both audible and ultrasonic bands run simultaneously by default (`dual_band = true`).
 
 ## Silent alternative: screen RGB loot-label detection
@@ -42,15 +42,15 @@ In a PoE2 `.filter` file, each tier can use a distinct `SetBorderColor` and `Set
 Known limits of screen detection:
 
 - It only sees item labels currently rendered on screen, so off-screen drops do not fire until they enter view.
-- PoE2 must run in Borderless Windowed or Windowed mode on Windows (exclusive fullscreen blocks GDI capture).
-- Linux capture currently uses `grim` on wlroots Wayland compositors (Hyprland, Sway).
+- PoE2 must run in Borderless Windowed or Windowed mode on Windows (exclusive fullscreen blocks GDI capture). Capture is Per-Monitor DPI-aware and targets the `Path of Exile 2` window directly on multi-monitor setups.
+- Linux capture uses `grim` on wlroots Wayland compositors (Hyprland, Sway) and falls back to ImageMagick `import` on X11.
 - Heavy HDR tone-mapping or custom color filters may require raising `tolerance` on each tier's `screen_color` rule.
 
 ## Non-audio game events via `Client.txt`
 
 `Client.txt` never records ground item drops, so it cannot replace audio or screen detection for loot. It does record deaths (`has been slain`), level ups (`is now level N`), incoming whispers (`@From`), and area transitions (`You have entered ...`).
 
-`poe2-buttplug` tails `Client.txt` alongside loot detection (auto-discovering Windows Steam/Standalone and Linux Steam/Proton `compatdata/2694490` paths), seeks to EOF on launch so old lines never replay, and handles log truncation cleanly.
+`poe2-buttplug` tails `Client.txt` alongside loot detection (auto-discovering Windows Steam/Standalone/Epic and Linux Steam/Proton installs via `libraryfolders.vdf`), seeks to EOF on launch so old lines never replay, and handles log truncation cleanly.
 
 ## Why other approaches are not used
 

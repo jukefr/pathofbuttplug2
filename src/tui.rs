@@ -30,6 +30,7 @@ use tokio::sync::watch;
 use tokio::time::{Duration, interval};
 
 static FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static KITTY_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn is_fullscreen_active() -> bool {
     FULLSCREEN_ACTIVE.load(Ordering::Relaxed)
@@ -50,6 +51,7 @@ impl TerminalGuard {
                 PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
             )
             .is_ok();
+        KITTY_ACTIVE.store(kitty_pushed, Ordering::Relaxed);
         FULLSCREEN_ACTIVE.store(true, Ordering::Relaxed);
         Ok(Self { kitty_pushed })
     }
@@ -60,6 +62,7 @@ impl Drop for TerminalGuard {
         FULLSCREEN_ACTIVE.store(false, Ordering::Relaxed);
         let mut stdout = io::stdout();
         if self.kitty_pushed {
+            KITTY_ACTIVE.store(false, Ordering::Relaxed);
             let _ = execute!(stdout, PopKeyboardEnhancementFlags);
         }
         let _ = execute!(stdout, DisableMouseCapture, LeaveAlternateScreen);
@@ -142,7 +145,7 @@ pub struct TuiState {
     pub capture_status: CaptureStatus,
     pub telemetry: SignalTelemetry,
     pub log_watcher_path: Option<String>,
-    pub screen_enabled: bool,
+    pub screen_error: Option<String>,
     pub http_port: Option<u16>,
     pub history: Vec<HistoryEntry>,
     pub scroll_from_bottom: usize,
@@ -161,8 +164,8 @@ impl TuiState {
         config: AppConfig,
         capture_status: CaptureStatus,
         log_watcher_path: Option<String>,
-        screen_enabled: bool,
         http_port: Option<u16>,
+        initial_notice: Option<String>,
     ) -> Self {
         Self {
             original_config: config.clone(),
@@ -172,11 +175,11 @@ impl TuiState {
             capture_status,
             telemetry: SignalTelemetry::default(),
             log_watcher_path,
-            screen_enabled,
+            screen_error: None,
             http_port,
             history: Vec::new(),
             scroll_from_bottom: 0,
-            status_notice: None,
+            status_notice: initial_notice,
             update_info: None,
             update_installing: false,
             modal: ModalState::None,
@@ -373,8 +376,12 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: The
         if let Some(log) = &state.log_watcher_path {
             parts.push(format!("log: {}", truncate_end(log, 28)));
         }
-        if state.screen_enabled {
-            parts.push("screen: active".into());
+        if state.config.screen.enabled {
+            if state.screen_error.is_some() {
+                parts.push("screen: error".into());
+            } else {
+                parts.push("screen: active".into());
+            }
         }
         if let Some(port) = state.http_port {
             parts.push(format!("http: 127.0.0.1:{port}"));
@@ -444,6 +451,13 @@ fn render_telemetry_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState, the
     } else if let Some(err) = &state.capture_status.last_error {
         Line::from(Span::styled(
             format!(" audio note: {}", truncate_end(err, area.width.saturating_sub(14) as usize)),
+            Style::default().fg(theme.warn),
+        ))
+    } else if state.config.screen.enabled
+        && let Some(err) = &state.screen_error
+    {
+        Line::from(Span::styled(
+            format!(" screen note: {}", truncate_end(err, area.width.saturating_sub(15) as usize)),
             Style::default().fg(theme.warn),
         ))
     } else {
@@ -551,8 +565,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: The
 }
 
 fn render_config_modal(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: Theme) {
-    let width = area.width.saturating_sub(4).clamp(44, 68);
-    let height = (CONFIG_FIELDS.len() as u16 + 6).min(area.height.saturating_sub(2));
+    let width = area.width.saturating_sub(4).clamp(40, 72).min(area.width);
+    let height = (CONFIG_FIELDS.len() as u16 + 6).min(area.height.saturating_sub(2).max(8));
     let modal_rect = centered_rect(width, height, area);
 
     frame.render_widget(Clear, modal_rect);
@@ -564,15 +578,22 @@ fn render_config_modal(frame: &mut Frame<'_>, area: Rect, state: &TuiState, them
     let inner = block.inner(modal_rect);
     frame.render_widget(block, modal_rect);
 
+    let inner_w = inner.width as usize;
+    let label_w = inner_w.saturating_sub(22).clamp(18, 33);
+    let val_w = inner_w.saturating_sub(label_w + 2);
+
     let mut lines = Vec::new();
     for (idx, &field) in CONFIG_FIELDS.iter().enumerate() {
         let selected = idx == state.config_selected;
-        let val = if selected && state.editing_text {
+        let raw_val = if selected && state.editing_text {
             format!("{}▏", state.edit_buffer)
         } else {
             state.field_value(field)
         };
-        let label = format!("{:<32}", field.label());
+        let label_txt = truncate_end(field.label(), label_w);
+        let label_padded = format!(" {label_txt:<label_w$} ");
+        let val_txt = truncate_end(&raw_val, val_w);
+        let val_padded = format!("{val_txt:<val_w$}");
         let (row_style, val_style) = if selected {
             (
                 Style::default().bg(theme.selected_bg).fg(theme.selected_fg),
@@ -588,16 +609,18 @@ fn render_config_modal(frame: &mut Frame<'_>, area: Rect, state: &TuiState, them
             )
         };
         lines.push(Line::from(vec![
-            Span::styled(format!(" {label}"), row_style),
-            Span::styled(val, val_style),
+            Span::styled(label_padded, row_style),
+            Span::styled(val_padded, val_style),
         ]));
     }
 
     lines.push(Line::from(""));
     let help = if state.editing_text {
         " Enter confirm · Esc cancel edit"
-    } else {
+    } else if inner_w >= 62 {
         " ↑/↓ move · ←/→/Space cycle · Enter edit · s save · Esc cancel"
+    } else {
+        " ↑/↓ move · ←/→ cycle · Enter edit · s save · Esc"
     };
     lines.push(Line::from(Span::styled(help, Style::default().fg(theme.muted))));
 
@@ -702,8 +725,11 @@ pub async fn run_fullscreen_tui(
     service: Arc<LootHapticsService>,
     capture_status_rx: watch::Receiver<CaptureStatus>,
     telemetry_rx: watch::Receiver<SignalTelemetry>,
-    log_watcher_path: Option<String>,
+    log_display_rx: watch::Receiver<Option<String>>,
+    screen_err_rx: watch::Receiver<Option<String>>,
+    config_reload_tx: watch::Sender<AppConfig>,
     http_port: Option<u16>,
+    initial_notice: Option<String>,
     shutdown_tx: watch::Sender<bool>,
 ) -> Result<()> {
     // Install panic hook restoring terminal cleanly if a panic occurs while in fullscreen.
@@ -712,12 +738,10 @@ pub async fn run_fullscreen_tui(
         if is_fullscreen_active() {
             FULLSCREEN_ACTIVE.store(false, Ordering::Relaxed);
             let mut stdout = io::stdout();
-            let _ = execute!(
-                stdout,
-                PopKeyboardEnhancementFlags,
-                DisableMouseCapture,
-                LeaveAlternateScreen
-            );
+            if KITTY_ACTIVE.swap(false, Ordering::Relaxed) {
+                let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+            }
+            let _ = execute!(stdout, DisableMouseCapture, LeaveAlternateScreen);
             let _ = disable_raw_mode();
         }
         prev_hook(info);
@@ -731,9 +755,9 @@ pub async fn run_fullscreen_tui(
     let mut state = TuiState::new(
         initial_config.clone(),
         capture_status_rx.borrow().clone(),
-        log_watcher_path,
-        initial_config.screen.enabled,
+        log_display_rx.borrow().clone(),
         http_port,
+        initial_notice,
     );
     state.history = service.history().await;
 
@@ -753,6 +777,8 @@ pub async fn run_fullscreen_tui(
     loop {
         state.capture_status = capture_status_rx.borrow().clone();
         state.telemetry = *telemetry_rx.borrow();
+        state.log_watcher_path = log_display_rx.borrow().clone();
+        state.screen_error = screen_err_rx.borrow().clone();
         state.bridge_status = bridge.status().await;
         state.service_state = service.state().await;
 
@@ -760,14 +786,22 @@ pub async fn run_fullscreen_tui(
 
         tokio::select! {
             _ = tick.tick() => {}
-            Ok(entry) = history_rx.recv() => {
-                state.history.push(entry);
-                if state.history.len() > 400 {
-                    state.history.remove(0);
-                }
-                // Preserve scroll position when user is scrolled up (non-yanking scroll).
-                if state.scroll_from_bottom > 0 {
-                    state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(1);
+            hist_res = history_rx.recv() => {
+                match hist_res {
+                    Ok(entry) => {
+                        state.history.push(entry);
+                        if state.history.len() > 400 {
+                            state.history.remove(0);
+                        }
+                        // Preserve scroll position when user is scrolled up (non-yanking scroll).
+                        if state.scroll_from_bottom > 0 {
+                            state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(1);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        state.history = service.history().await;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
             Some(found) = upd_rx.recv() => {
@@ -818,6 +852,7 @@ pub async fn run_fullscreen_tui(
                             &config_path,
                             &bridge,
                             &service,
+                            &config_reload_tx,
                             &install_tx,
                         ).await {
                             break;
@@ -841,6 +876,7 @@ async fn handle_key(
     config_path: &Path,
     bridge: &Arc<dyn HapticBridge>,
     service: &Arc<LootHapticsService>,
+    config_reload_tx: &watch::Sender<AppConfig>,
     install_tx: &tokio::sync::mpsc::Sender<Result<PathBuf, String>>,
 ) -> bool {
     match state.modal {
@@ -856,7 +892,13 @@ async fn handle_key(
                     KeyCode::Backspace => {
                         state.edit_buffer.pop();
                     }
-                    KeyCode::Char(c) => state.edit_buffer.push(c),
+                    KeyCode::Char(c)
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        state.edit_buffer.push(c);
+                    }
                     _ => {}
                 }
                 return false;
@@ -898,8 +940,10 @@ async fn handle_key(
                     } else {
                         state.config = to_save.clone();
                         state.original_config = to_save.clone();
-                        service.update_config(to_save).await;
-                        state.status_notice = Some(format!("Saved {}", config_path.display()));
+                        service.update_config(to_save.clone()).await;
+                        let _ = config_reload_tx.send(to_save);
+                        state.status_notice =
+                            Some(format!("Saved & applied live ({})", config_path.display()));
                         state.modal = ModalState::None;
                     }
                 }
@@ -1035,8 +1079,8 @@ mod tests {
                 last_error: None,
             },
             None,
-            false,
             Some(36401),
+            None,
         );
         let huge_markdown = (0..40)
             .map(|i| {
@@ -1078,5 +1122,44 @@ mod tests {
             rendered.contains("[ Later ]"),
             "Later button was clipped on 80x24 terminal!"
         );
+    }
+
+    #[test]
+    fn config_modal_renders_cleanly_on_80x24_and_narrow_terminals() {
+        for (w, h) in [(80u16, 24u16), (52u16, 20u16)] {
+            let mut state = TuiState::new(
+                AppConfig::default(),
+                CaptureStatus {
+                    active: true,
+                    backend: "parec".into(),
+                    source: "@DEFAULT_MONITOR@".into(),
+                    sample_rate: 48_000,
+                    last_error: None,
+                },
+                None,
+                Some(36401),
+                None,
+            );
+            state.modal = ModalState::Config;
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| render_tui(f, &state)).unwrap();
+
+            let rendered: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(
+                rendered.contains("Settings"),
+                "Settings title missing on {w}x{h}"
+            );
+            assert!(
+                rendered.contains("s save"),
+                "Settings save hint clipped on {w}x{h}"
+            );
+        }
     }
 }

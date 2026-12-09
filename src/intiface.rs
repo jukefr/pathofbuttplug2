@@ -201,6 +201,8 @@ impl HapticBridge for IntifaceBridge {
 
         // Fresh ButtplugClient per connection because buttplug v11/12 consumes its request receiver on connect.
         let client = Arc::new(ButtplugClient::new("Path of Buttplug 2"));
+        // Subscribe to the event stream BEFORE connecting so initial DeviceAdded / ServerDisconnect events are never missed.
+        let mut events = client.event_stream();
         let connect_result =
             tokio::time::timeout(Duration::from_secs(6), client.connect(connector)).await;
 
@@ -216,8 +218,29 @@ impl HapticBridge for IntifaceBridge {
 
         let scanning = client.start_scanning().await.is_ok();
 
+        // buttplug_client handles DeviceList asynchronously on its internal event loop after
+        // run_handshake() returns. Wait briefly until at least one device appears or the
+        // initial scan settles so one-shot commands like `emit` never race an empty device map.
+        if client.devices().is_empty() {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(350);
+            while client.devices().is_empty() && client.connected() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining.min(Duration::from_millis(30)), events.next())
+                    .await
+                {
+                    Ok(Some(ButtplugClientEvent::DeviceAdded(_)))
+                    | Ok(Some(ButtplugClientEvent::ScanningFinished))
+                    | Ok(Some(ButtplugClientEvent::ServerDisconnect))
+                    | Ok(None) => break,
+                    Ok(Some(_)) | Err(_) => {}
+                }
+            }
+        }
+
         // Drain server disconnect events in background so the broadcast channel never lags.
-        let mut events = client.event_stream();
         tokio::spawn(async move {
             while let Some(ev) = events.next().await {
                 if matches!(ev, ButtplugClientEvent::ServerDisconnect) {
@@ -309,10 +332,15 @@ impl HapticBridge for IntifaceBridge {
                 return Err(anyhow!("Device output command failed: {err}"));
             }
 
+            if *cancel.borrow() {
+                cancelled = true;
+                break;
+            }
+
             tokio::select! {
                 _ = sleep(Duration::from_millis(step.duration_ms)) => {}
-                _ = cancel.changed() => {
-                    if *cancel.borrow() {
+                res = cancel.changed() => {
+                    if res.is_err() || *cancel.borrow() {
                         cancelled = true;
                         break;
                     }
@@ -322,10 +350,14 @@ impl HapticBridge for IntifaceBridge {
             if idx + 1 < steps.len() {
                 let _ = device.stop().await;
                 if step.pause_ms > 0 {
+                    if *cancel.borrow() {
+                        cancelled = true;
+                        break;
+                    }
                     tokio::select! {
                         _ = sleep(Duration::from_millis(step.pause_ms)) => {}
-                        _ = cancel.changed() => {
-                            if *cancel.borrow() {
+                        res = cancel.changed() => {
+                            if res.is_err() || *cancel.borrow() {
                                 cancelled = true;
                                 break;
                             }
@@ -482,9 +514,8 @@ mod tests {
         let bridge = IntifaceBridge::new(url, Some("Lush".into()));
 
         bridge.connect().await.unwrap();
-        // Wait briefly for the internal event loop to process DeviceList.
-        tokio::time::sleep(Duration::from_millis(80)).await;
 
+        // Devices must be ready IMMEDIATELY after connect() with zero arbitrary sleep!
         let st = bridge.status().await;
         assert!(st.connected);
         assert_eq!(st.server_name.as_deref(), Some("Mock Intiface Central v4"));

@@ -680,6 +680,18 @@ impl AppConfig {
         if self.audio.sample_rate < 8_000 {
             self.audio.sample_rate = default_sample_rate();
         }
+        if !self.audio.min_rms.is_finite() {
+            self.audio.min_rms = default_min_rms();
+        }
+        if !self.audio.min_snr_ratio.is_finite() {
+            self.audio.min_snr_ratio = default_min_snr_ratio();
+        }
+        if !self.safety.max_intensity.is_finite() {
+            self.safety.max_intensity = default_max_intensity();
+        }
+        if !self.safety.intensity_scale.is_finite() {
+            self.safety.intensity_scale = default_intensity_scale();
+        }
         self.audio.min_rms = self.audio.min_rms.clamp(0.0001, 0.5);
         self.audio.min_snr_ratio = self.audio.min_snr_ratio.clamp(1.5, 100.0);
         self.safety.max_intensity = self.safety.max_intensity.clamp(0.05, 1.0);
@@ -698,6 +710,9 @@ impl AppConfig {
                 tier.cooldown_ms = 500;
             }
             for step in &mut tier.steps {
+                if !step.intensity.is_finite() {
+                    step.intensity = 0.25;
+                }
                 step.intensity = step.intensity.clamp(0.0, 1.0);
                 if step.duration_ms == 0 {
                     step.duration_ms = 50;
@@ -841,6 +856,29 @@ fn migrate_legacy_json(text: &str) -> Result<AppConfig> {
     Ok(cfg)
 }
 
+fn parse_json_config(text: &str) -> Result<AppConfig> {
+    let val: serde_json::Value =
+        serde_json::from_str(text).context("Failed to parse JSON config")?;
+    let is_v2 = val
+        .as_object()
+        .map(|obj| {
+            obj.contains_key("schema_version")
+                || obj.contains_key("intiface_url")
+                || obj.contains_key("safety")
+                || obj.contains_key("log_watcher")
+        })
+        .unwrap_or(false);
+
+    if is_v2 {
+        let mut cfg: AppConfig =
+            serde_json::from_value(val).context("Failed to parse JSON AppConfig")?;
+        cfg.normalize()?;
+        Ok(cfg)
+    } else {
+        migrate_legacy_json(text)
+    }
+}
+
 pub fn load_config(path: &Path) -> Result<AppConfig> {
     if path.exists() {
         let text = fs::read_to_string(path)
@@ -848,7 +886,7 @@ pub fn load_config(path: &Path) -> Result<AppConfig> {
         let mut cfg = if path.extension().and_then(|e| e.to_str()) == Some("json")
             || text.trim_start().starts_with('{')
         {
-            migrate_legacy_json(&text)?
+            parse_json_config(&text)?
         } else {
             toml::from_str::<AppConfig>(&text)
                 .with_context(|| format!("Failed to parse TOML config at {}", path.display()))?
@@ -998,6 +1036,34 @@ mod tests {
         assert_eq!(cfg.tiers["rare"].label, "Rare+");
         assert_eq!(cfg.tiers["rare"].cooldown_ms, 2222);
         assert!(cfg.tiers.contains_key("unique"));
+    }
+
+    #[test]
+    fn json_config_path_creates_and_reloads_without_bricking() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("custom.json");
+
+        let first = load_config(&path).unwrap();
+        assert!(path.exists());
+        let second = load_config(&path).unwrap();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn normalizes_nan_and_infinite_floats_safely() {
+        let mut cfg = AppConfig::default();
+        cfg.audio.min_rms = f32::NAN;
+        cfg.audio.min_snr_ratio = f32::INFINITY;
+        cfg.safety.max_intensity = f64::NAN;
+        cfg.safety.intensity_scale = f64::NEG_INFINITY;
+        cfg.tiers.get_mut("jackpot").unwrap().steps[0].intensity = f64::NAN;
+
+        cfg.normalize().unwrap();
+        assert!(cfg.audio.min_rms.is_finite());
+        assert!(cfg.audio.min_snr_ratio.is_finite());
+        assert!(cfg.safety.max_intensity.is_finite());
+        assert!(cfg.safety.intensity_scale.is_finite());
+        assert!(cfg.tiers["jackpot"].steps[0].intensity.is_finite());
     }
 
     #[test]

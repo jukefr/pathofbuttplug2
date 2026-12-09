@@ -134,6 +134,55 @@ pub fn decode_f32le_to_mono(bytes: &[u8], channels: usize) -> Vec<f32> {
     out
 }
 
+/// Decode interleaved signed 24-bit little-endian PCM bytes into mono f32 samples.
+#[allow(dead_code)]
+pub fn decode_pcm24le_to_mono(bytes: &[u8], channels: usize) -> Vec<f32> {
+    let ch = channels.max(1);
+    let frame_bytes = ch * 3;
+    let frame_count = bytes.len() / frame_bytes;
+    let mut out = Vec::with_capacity(frame_count);
+    let inv = 1.0_f32 / (ch as f32 * 8_388_608.0_f32);
+
+    for frame in bytes.chunks_exact(frame_bytes) {
+        let mut acc = 0.0_f32;
+        for c in 0..ch {
+            let b0 = frame[c * 3] as i32;
+            let b1 = (frame[c * 3 + 1] as i32) << 8;
+            let b2 = (frame[c * 3 + 2] as i32) << 16;
+            // Sign-extend 24-bit integer to 32-bit.
+            let sample = ((b0 | b1 | b2) << 8) >> 8;
+            acc += sample as f32;
+        }
+        out.push(acc * inv);
+    }
+    out
+}
+
+/// Decode interleaved signed 32-bit little-endian PCM bytes into mono f32 samples.
+#[allow(dead_code)]
+pub fn decode_pcm32le_to_mono(bytes: &[u8], channels: usize) -> Vec<f32> {
+    let ch = channels.max(1);
+    let frame_bytes = ch * 4;
+    let frame_count = bytes.len() / frame_bytes;
+    let mut out = Vec::with_capacity(frame_count);
+    let inv = 1.0_f32 / (ch as f32 * 2_147_483_648.0_f32);
+
+    for frame in bytes.chunks_exact(frame_bytes) {
+        let mut acc = 0.0_f32;
+        for c in 0..ch {
+            let sample = i32::from_le_bytes([
+                frame[c * 4],
+                frame[c * 4 + 1],
+                frame[c * 4 + 2],
+                frame[c * 4 + 3],
+            ]) as f32;
+            acc += sample;
+        }
+        out.push(acc * inv);
+    }
+    out
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
@@ -330,6 +379,35 @@ mod linux {
         }
     }
 
+    pub(crate) fn build_pw_record_args(
+        target: Option<&str>,
+        sample_rate: u32,
+        channels: usize,
+    ) -> Vec<String> {
+        let mut args = vec![
+            "--raw".into(),
+            "--rate".into(),
+            sample_rate.to_string(),
+            "--channels".into(),
+            channels.to_string(),
+            "--format".into(),
+            "s16".into(),
+            "--latency".into(),
+            "25ms".into(),
+            "-P".into(),
+            "stream.capture.sink=true".into(),
+        ];
+        if let Some(t) = target {
+            let clean = t.trim().strip_suffix(".monitor").unwrap_or(t.trim());
+            if !clean.is_empty() && clean != "@DEFAULT_MONITOR@" {
+                args.push("--target".into());
+                args.push(clean.to_string());
+            }
+        }
+        args.push("-".into());
+        args
+    }
+
     async fn run_once(
         pw_node: Option<&str>,
         pulse_source: &str,
@@ -341,22 +419,11 @@ mod linux {
         let channels = 2usize;
         let mut candidates: Vec<(&str, Vec<String>, String)> = Vec::new();
 
-        // If targeting a PipeWire application stream node directly, prefer pw-record.
+        // If targeting a PipeWire application stream node directly, prefer pw-record with sink capture.
         if let Some(node_id) = pw_node {
             candidates.push((
                 "pw-record",
-                vec![
-                    "--raw".into(),
-                    "--rate".into(),
-                    sample_rate.to_string(),
-                    "--channels".into(),
-                    channels.to_string(),
-                    "--format".into(),
-                    "s16".into(),
-                    "--target".into(),
-                    node_id.to_string(),
-                    "-".into(),
-                ],
+                build_pw_record_args(Some(node_id), sample_rate, channels),
                 format!("pw-node:{node_id}"),
             ));
         }
@@ -376,20 +443,16 @@ mod linux {
             pulse_source.to_string(),
         ));
 
+        // Pure PipeWire fallback (when `parec` is unavailable): never pass PulseAudio's
+        // `@DEFAULT_MONITOR@` string to `pw-record`; use `-P stream.capture.sink=true` instead.
+        let pw_fallback_target = if pulse_source == "@DEFAULT_MONITOR@" {
+            None
+        } else {
+            Some(pulse_source)
+        };
         candidates.push((
             "pw-record",
-            vec![
-                "--raw".into(),
-                "--rate".into(),
-                sample_rate.to_string(),
-                "--channels".into(),
-                channels.to_string(),
-                "--format".into(),
-                "s16".into(),
-                "--target".into(),
-                pulse_source.to_string(),
-                "-".into(),
-            ],
+            build_pw_record_args(pw_fallback_target, sample_rate, channels),
             pulse_source.to_string(),
         ));
 
@@ -482,19 +545,33 @@ mod windows_wasapi {
     use std::collections::VecDeque;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use sysinfo::{ProcessRefreshKind, RefreshKind, System};
+    use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, System};
     use tokio::time::{Duration, sleep};
     use wasapi::{
         AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat,
         initialize_mta,
     };
 
-    const POE2_PROCESS_NAMES: &[&str] = &[
-        "PathOfExileSteam.exe",
-        "PathOfExile.exe",
-        "PathOfExile_x64.exe",
-        "PathOfExile_x64Steam.exe",
-    ];
+    #[derive(Debug, Clone, Copy)]
+    enum CapturedFormat {
+        Float32,
+        Int16,
+        Int24,
+        Int32,
+    }
+
+    fn is_poe2_exe(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        lower.starts_with("pathofexile") && lower.ends_with(".exe")
+    }
+
+    fn is_pid_alive(pid: u32) -> bool {
+        let refreshes = RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing());
+        let Ok(system) = System::new_with_specifics(refreshes) else {
+            return true;
+        };
+        system.process(Pid::from_u32(pid)).is_some()
+    }
 
     pub fn list_sources() -> Vec<AudioSourceInfo> {
         let mut results = Vec::new();
@@ -544,9 +621,7 @@ mod windows_wasapi {
             let lower = name.to_lowercase();
             let matched = match custom_query {
                 Some(q) => lower.contains(&q.to_lowercase()),
-                None => POE2_PROCESS_NAMES
-                    .iter()
-                    .any(|p| p.eq_ignore_ascii_case(&name)),
+                None => is_poe2_exe(&name),
             };
             if matched {
                 return Some((proc_info.pid().as_u32(), name.into_owned()));
@@ -629,6 +704,15 @@ mod windows_wasapi {
         }
     }
 
+    fn decode_captured(bytes: &[u8], channels: usize, fmt: CapturedFormat) -> Vec<f32> {
+        match fmt {
+            CapturedFormat::Float32 => decode_f32le_to_mono(bytes, channels),
+            CapturedFormat::Int16 => decode_pcm16le_to_mono(bytes, channels),
+            CapturedFormat::Int24 => decode_pcm24le_to_mono(bytes, channels),
+            CapturedFormat::Int32 => decode_pcm32le_to_mono(bytes, channels),
+        }
+    }
+
     fn run_wasapi_blocking(
         requested_source: &str,
         preferred_sample_rate: u32,
@@ -638,19 +722,27 @@ mod windows_wasapi {
     ) -> Result<()> {
         let _ = initialize_mta();
 
-        let channels = 2usize;
-        let sample_rate = preferred_sample_rate.max(44_100);
-        let desired_format = WaveFormat::new(32, 32, SampleType::Float, sample_rate as usize, channels, None);
-        let blockalign = desired_format.get_blockalign() as usize;
+        let mut channels = 2usize;
+        let mut sample_rate = preferred_sample_rate.max(44_100);
+        let desired_format =
+            WaveFormat::new(32, 32, SampleType::Float, sample_rate as usize, channels, None);
+        let mut blockalign = desired_format.get_blockalign() as usize;
+        let mut captured_fmt = CapturedFormat::Float32;
 
         let req = requested_source.trim();
         let mut selected_label = String::new();
         let mut backend_name = "wasapi-loopback".to_string();
+        let mut watched_pid: Option<u32> = None;
+        let mut tracked_default_device_id: Option<String> = None;
+        let mut use_event_mode = false;
 
         // Attempt per-process WASAPI Application Loopback when source is "auto" or "process:<name>".
         let mut maybe_client: Option<AudioClient> = None;
         if req.eq_ignore_ascii_case("auto") || req.starts_with("process:") {
-            let query = req.strip_prefix("process:").map(str::trim).filter(|s| !s.is_empty());
+            let query = req
+                .strip_prefix("process:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             if let Some((pid, pname)) = find_process_pid(query)
                 && let Ok(mut app_client) = AudioClient::new_application_loopback_client(pid, true)
             {
@@ -664,21 +756,27 @@ mod windows_wasapi {
                 {
                     backend_name = "wasapi-process-loopback".into();
                     selected_label = format!("process:{pname} (PID {pid})");
+                    watched_pid = Some(pid);
+                    use_event_mode = true;
                     maybe_client = Some(app_client);
                 }
             }
         }
 
         // Fall back to standard WASAPI render-device loopback (captures system output audio).
+        // Uses PollingShared (immune to EVENTCALLBACK + LOOPBACK driver E_INVALIDARG / silent-event bugs)
+        // with automatic fallback to the device's native mix format if autoconvert is rejected.
         let audio_client = match maybe_client {
             Some(c) => c,
             None => {
-                let enumerator = DeviceEnumerator::new().context("Failed to create WASAPI DeviceEnumerator")?;
-                let device = if !req.is_empty()
-                    && !req.eq_ignore_ascii_case("auto")
-                    && !req.eq_ignore_ascii_case("default")
-                    && !req.starts_with("process:")
-                {
+                let enumerator =
+                    DeviceEnumerator::new().context("Failed to create WASAPI DeviceEnumerator")?;
+                let using_default = req.is_empty()
+                    || req.eq_ignore_ascii_case("auto")
+                    || req.eq_ignore_ascii_case("default")
+                    || req.starts_with("process:");
+
+                let device = if !using_default {
                     let req_lower = req.to_lowercase();
                     let collection = enumerator
                         .get_device_collection(Direction::Render)
@@ -695,9 +793,11 @@ mod windows_wasapi {
                     }
                     found.context(format!("No Windows output audio device matching '{req}'"))?
                 } else {
-                    enumerator
+                    let dev = enumerator
                         .get_default_device(Direction::Render)
-                        .context("Failed to get default Windows playback device for WASAPI loopback")?
+                        .context("Failed to get default Windows playback device for WASAPI loopback")?;
+                    tracked_default_device_id = dev.get_id().ok();
+                    dev
                 };
 
                 selected_label = device
@@ -707,22 +807,59 @@ mod windows_wasapi {
                 let mut client = device
                     .get_iaudioclient()
                     .context("Failed to activate WASAPI IAudioClient")?;
-                let (_def_time, min_time) = client.get_device_period().unwrap_or((100_000, 100_000));
-                let mode = StreamMode::EventsShared {
+                let (def_time, _min_time) =
+                    client.get_device_period().unwrap_or((100_000, 100_000));
+                let buf_hns = def_time.max(100_000) * 2;
+                let auto_mode = StreamMode::PollingShared {
                     autoconvert: true,
-                    buffer_duration_hns: min_time,
+                    buffer_duration_hns: buf_hns,
                 };
-                // Opening a Direction::Render device with Direction::Capture activates WASAPI Loopback!
-                client
-                    .initialize_client(&desired_format, Direction::Capture, mode, None)
-                    .context("Failed to initialize WASAPI loopback client")?;
-                client
+
+                if client
+                    .initialize_client(&desired_format, Direction::Capture, auto_mode, None)
+                    .is_ok()
+                {
+                    client
+                } else {
+                    // Fallback: re-activate and capture using the endpoint's exact native mix format
+                    // (handles surround 5.1/7.1, 44.1/96/192 kHz, or drivers rejecting AUTOCONVERTPCM).
+                    let mut native_client = device
+                        .get_iaudioclient()
+                        .context("Failed to re-activate WASAPI IAudioClient for mixformat fallback")?;
+                    let mix = native_client
+                        .get_mixformat()
+                        .context("Failed to query WASAPI native mix format")?;
+                    sample_rate = mix.get_samplespersec();
+                    channels = (mix.get_nchannels() as usize).max(1);
+                    blockalign = (mix.get_blockalign() as usize).max(channels * 2);
+                    captured_fmt = match (mix.get_subformat().ok(), mix.get_bitspersample()) {
+                        (Some(SampleType::Float), _) => CapturedFormat::Float32,
+                        (_, 16) => CapturedFormat::Int16,
+                        (_, 24) => CapturedFormat::Int24,
+                        (_, 32) => CapturedFormat::Int32,
+                        _ => CapturedFormat::Float32,
+                    };
+                    let native_mode = StreamMode::PollingShared {
+                        autoconvert: false,
+                        buffer_duration_hns: buf_hns,
+                    };
+                    native_client
+                        .initialize_client(&mix, Direction::Capture, native_mode, None)
+                        .context("Failed to initialize WASAPI loopback client with native mix format")?;
+                    native_client
+                }
             }
         };
 
-        let h_event = audio_client
-            .set_get_eventhandle()
-            .context("Failed to attach WASAPI event handle")?;
+        let maybe_event = if use_event_mode {
+            Some(
+                audio_client
+                    .set_get_eventhandle()
+                    .context("Failed to attach WASAPI event handle")?,
+            )
+        } else {
+            None
+        };
         let capture_client = audio_client
             .get_audiocaptureclient()
             .context("Failed to acquire WASAPI capture client")?;
@@ -739,39 +876,79 @@ mod windows_wasapi {
         });
 
         let mut sample_queue = VecDeque::<u8>::with_capacity(blockalign * 4096);
-        let silence_chunk_len = (sample_rate as usize) / 20; // 50 ms silence on idle loopback timeout
+        let mut idle_ms: u64 = 0;
+        let mut liveness_check_ms: u64 = 0;
 
         while !stop_flag.load(Ordering::Relaxed) {
-            // Wait up to 50 ms for audio buffer event.
-            // On Windows WASAPI loopback, timeouts are completely normal whenever the system is silent!
-            match h_event.wait_for_event(50) {
-                Ok(()) => {
-                    loop {
-                        let next = capture_client.get_next_packet_size().unwrap_or(None).unwrap_or(0);
-                        if next == 0 {
-                            break;
-                        }
-                        capture_client
-                            .read_from_device_to_deque(&mut sample_queue)
-                            .context("WASAPI loopback read failed")?;
-                    }
+            let step_ms: u64 = if let Some(ref h_event) = maybe_event {
+                match h_event.wait_for_event(50) {
+                    Ok(()) => 0,
+                    Err(_) => 50,
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(12));
+                12
+            };
 
-                    let usable = sample_queue.len() - (sample_queue.len() % blockalign);
-                    if usable > 0 {
-                        let bytes: Vec<u8> = sample_queue.drain(..usable).collect();
-                        let mono = decode_f32le_to_mono(&bytes, channels);
+            let mut read_any_packet = false;
+            loop {
+                let next = capture_client
+                    .get_next_packet_size()
+                    .context("WASAPI get_next_packet_size failed")?
+                    .unwrap_or(0);
+                if next == 0 {
+                    break;
+                }
+                read_any_packet = true;
+                capture_client
+                    .read_from_device_to_deque(&mut sample_queue)
+                    .context("WASAPI loopback read failed")?;
+            }
+
+            let usable = sample_queue.len() - (sample_queue.len() % blockalign);
+            if usable > 0 {
+                idle_ms = 0;
+                liveness_check_ms = 0;
+                let bytes: Vec<u8> = sample_queue.drain(..usable).collect();
+                let mono = decode_captured(&bytes, channels, captured_fmt);
+                let _ = tx.try_send(AudioChunk {
+                    sample_rate,
+                    samples: mono,
+                });
+            } else if !read_any_packet {
+                idle_ms += step_ms.max(12);
+                liveness_check_ms += step_ms.max(12);
+
+                // Push 50 ms of silence when idle so DSP virtual clock advances and expires stale sequences.
+                if idle_ms >= 50 {
+                    let silence_len = ((sample_rate as u64 * idle_ms) / 1000) as usize;
+                    idle_ms = 0;
+                    if silence_len > 0 {
                         let _ = tx.try_send(AudioChunk {
                             sample_rate,
-                            samples: mono,
+                            samples: vec![0.0_f32; silence_len],
                         });
                     }
                 }
-                Err(_) => {
-                    // Push silence so DSP virtual clock advances and expires stale partial patterns cleanly.
-                    let _ = tx.try_send(AudioChunk {
-                        sample_rate,
-                        samples: vec![0.0_f32; silence_chunk_len],
-                    });
+
+                // Every ~2s while idle, check if a watched PoE2 PID exited or the default audio device changed.
+                if liveness_check_ms >= 2_000 {
+                    liveness_check_ms = 0;
+                    if let Some(pid) = watched_pid
+                        && !is_pid_alive(pid)
+                    {
+                        let _ = audio_client.stop_stream();
+                        return Ok(());
+                    }
+                    if let Some(ref old_id) = tracked_default_device_id
+                        && let Ok(enumerator) = DeviceEnumerator::new()
+                        && let Ok(dev) = enumerator.get_default_device(Direction::Render)
+                        && let Ok(cur_id) = dev.get_id()
+                        && &cur_id != old_id
+                    {
+                        let _ = audio_client.stop_stream();
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -813,5 +990,43 @@ mod tests {
         assert_eq!(mono.len(), 2);
         assert!((mono[0] - 0.6).abs() < 1e-5);
         assert!((mono[1] - 0.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn decodes_pcm24le_and_pcm32le_multichannel_to_mono() {
+        // 24-bit stereo: L = +4194304 (+0.5), R = +4194304 (+0.5) => +0.5
+        //                L = -8388608 (-1.0), R = 0 => -0.5
+        let bytes24 = [
+            0x00, 0x00, 0x40, 0x00, 0x00, 0x40,
+            0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
+        ];
+        let mono24 = decode_pcm24le_to_mono(&bytes24, 2);
+        assert_eq!(mono24.len(), 2);
+        assert!((mono24[0] - 0.5).abs() < 1e-4);
+        assert!((mono24[1] - (-0.5)).abs() < 1e-4);
+
+        // 32-bit 4-channel: [0.5, 0.5, 0.5, 0.5] => 0.5
+        let half = (1_i32 << 30).to_le_bytes();
+        let mut bytes32 = Vec::new();
+        for _ in 0..4 {
+            bytes32.extend_from_slice(&half);
+        }
+        let mono32 = decode_pcm32le_to_mono(&bytes32, 4);
+        assert_eq!(mono32.len(), 1);
+        assert!((mono32[0] - 0.5).abs() < 1e-4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pw_record_args_use_sink_capture_and_never_pass_default_monitor() {
+        let default_args = linux::build_pw_record_args(None, 48_000, 2);
+        assert!(default_args.contains(&"stream.capture.sink=true".to_string()));
+        assert!(!default_args.iter().any(|a| a.contains("@DEFAULT_MONITOR@")));
+        assert!(!default_args.contains(&"--target".to_string()));
+
+        let sink_args = linux::build_pw_record_args(Some("alsa_output.pci.monitor"), 48_000, 2);
+        assert!(sink_args.contains(&"stream.capture.sink=true".to_string()));
+        assert!(sink_args.contains(&"alsa_output.pci".to_string()));
+        assert!(!sink_args.iter().any(|a| a.ends_with(".monitor")));
     }
 }

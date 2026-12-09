@@ -142,6 +142,8 @@ fn status_from_result(result: &TriggerResult) -> StatusCode {
     let reason = result.reason.as_deref().unwrap_or("");
     if reason.contains("cooling down") || reason.contains("already active") {
         StatusCode::TOO_MANY_REQUESTS
+    } else if reason.contains("Cancelled") || reason.contains("Preempted") {
+        StatusCode::CONFLICT
     } else if reason.contains("Unknown tier") {
         StatusCode::UNPROCESSABLE_ENTITY
     } else {

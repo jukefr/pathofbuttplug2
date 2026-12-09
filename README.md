@@ -56,7 +56,7 @@ Inside the TUI, press `1` through `6` to test tiers, `Space` for emergency stop,
 ## Requirements
 
 - [Intiface Central](https://intiface.com/central/) running locally (default `ws://127.0.0.1:12345`)
-- Linux: PipeWire or PulseAudio (`parec` or `pw-record`) for audio mode; `grim` on wlroots Wayland for optional `screen` mode
+- Linux: PipeWire or PulseAudio (`parec` or `pw-record`) for audio mode; `grim` (Wayland) or ImageMagick `import` (X11) for optional `screen` mode
 - Windows 10 or 11: built-in WASAPI and GDI (no extra tools needed)
 
 ## License

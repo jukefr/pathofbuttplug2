@@ -148,6 +148,10 @@ pub enum Command {
         /// Also copy generated sounds into your auto-detected Path of Exile 2 filter folder
         #[arg(long = "install-poe2")]
         install_poe2: bool,
+
+        /// Relative sound subfolder used with --install-poe2 (defaults to "pob2")
+        #[arg(long = "sound-subdir", default_value = "pob2")]
+        sound_subdir: String,
     },
 
     /// Embed an ultrasonic or audible detection signature into an existing PoE2 loot filter sound
