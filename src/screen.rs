@@ -307,10 +307,10 @@ fn capture_windows_gdi_rgb24() -> Result<(u32, u32, Vec<u8>)> {
         }
 
         let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-        for px in bgra.chunks_exact(4) {
-            rgb.push(px[2]); // R
-            rgb.push(px[1]); // G
-            rgb.push(px[0]); // B
+        for &[b, g, r, _] in bgra.as_chunks::<4>().0 {
+            rgb.push(r);
+            rgb.push(g);
+            rgb.push(b);
         }
         Ok((w, h, rgb))
     }
