@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use std::pin::pin;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tokio::time::{Duration, sleep};
@@ -372,6 +372,7 @@ pub struct IntifaceBridge {
     target: RwLock<BridgeTarget>,
     active: Mutex<Option<ActiveClient>>,
     connect_lock: Mutex<()>,
+    disconnect_epoch: AtomicU64,
     last_error: RwLock<Option<String>>,
 }
 
@@ -390,6 +391,7 @@ impl IntifaceBridge {
             target: RwLock::new(target),
             active: Mutex::new(None),
             connect_lock: Mutex::new(()),
+            disconnect_epoch: AtomicU64::new(0),
             last_error: RwLock::new(None),
         }
     }
@@ -615,7 +617,12 @@ fn supported_output_labels(device: &ButtplugClientDevice) -> Vec<String> {
 }
 
 fn make_output_cmd(output_type: OutputType, intensity: f64) -> ClientDeviceOutputCommand {
-    let val = ClientDeviceCommandValue::Percent(intensity.clamp(0.0, 1.0));
+    let safe = if intensity.is_finite() {
+        intensity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let val = ClientDeviceCommandValue::Percent(safe);
     match output_type {
         OutputType::Vibrate => ClientDeviceOutputCommand::Vibrate(val),
         OutputType::Oscillate => ClientDeviceOutputCommand::Oscillate(val),
@@ -717,6 +724,7 @@ impl HapticBridge for IntifaceBridge {
                 let _ = tokio::time::timeout(Duration::from_secs(2), server.shutdown()).await;
             }
 
+            let start_epoch = self.disconnect_epoch.load(Ordering::SeqCst);
             let target = self.target.read().await.clone();
 
             let (client, embedded_server, mut events): (
@@ -731,6 +739,9 @@ impl HapticBridge for IntifaceBridge {
                         if target.requires_reconnect(&latest) {
                             continue;
                         }
+                        if self.disconnect_epoch.load(Ordering::SeqCst) != start_epoch {
+                            bail!("Connection cancelled by disconnect");
+                        }
                         *self.last_error.write().await = Some(err.to_string());
                         return Err(err);
                     }
@@ -742,22 +753,30 @@ impl HapticBridge for IntifaceBridge {
                         if target.requires_reconnect(&latest) {
                             continue;
                         }
+                        if self.disconnect_epoch.load(Ordering::SeqCst) != start_epoch {
+                            bail!("Connection cancelled by disconnect");
+                        }
                         *self.last_error.write().await = Some(err.to_string());
                         return Err(err);
                     }
                 },
             };
 
-            // If `set_target()` switched modes/URL/transports while we were connecting,
-            // discard this stale connection immediately and retry with the latest target!
-            if target.requires_reconnect(&*self.target.read().await) {
+            // If `set_target()` switched modes/URL/transports or `disconnect()` ran while we were
+            // connecting, discard this stale connection immediately!
+            let target_changed = target.requires_reconnect(&*self.target.read().await);
+            let disconnected = self.disconnect_epoch.load(Ordering::SeqCst) != start_epoch;
+            if target_changed || disconnected {
                 let _ = client.stop_all_devices().await;
                 let _ = client.disconnect().await;
                 if let Some(server) = embedded_server {
                     let _ = tokio::time::timeout(Duration::from_secs(2), server.disconnect()).await;
                     let _ = tokio::time::timeout(Duration::from_secs(2), server.shutdown()).await;
                 }
-                continue;
+                if target_changed {
+                    continue;
+                }
+                bail!("Connection cancelled by disconnect");
             }
 
             let scan_error = match client.start_scanning().await {
@@ -796,22 +815,45 @@ impl HapticBridge for IntifaceBridge {
                 }
             }
 
-            // Re-check once more right before storing `active` so a concurrent `set_target()` can
-            // never leave a stale mode installed.
-            if target.requires_reconnect(&*self.target.read().await) {
-                let _ = client.stop_all_devices().await;
-                let _ = client.stop_scanning().await;
-                let _ = client.disconnect().await;
-                if let Some(server) = embedded_server {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), server.disconnect()).await;
-                    let _ = tokio::time::timeout(Duration::from_secs(2), server.shutdown()).await;
+            // Linearize the final target/disconnect check with installing `active` under `self.active`
+            // so a concurrent `set_target()` or `disconnect()` can never race and leak a connection.
+            let enabled_transports = match target.mode {
+                ServerMode::External => vec!["websocket-client".to_string()],
+                ServerMode::Embedded => target.embedded.enabled_transports(),
+            };
+            {
+                let mut active_guard = self.active.lock().await;
+                let target_changed = target.requires_reconnect(&*self.target.read().await);
+                let disconnected = self.disconnect_epoch.load(Ordering::SeqCst) != start_epoch;
+                if target_changed || disconnected {
+                    drop(active_guard);
+                    let _ = client.stop_all_devices().await;
+                    let _ = client.stop_scanning().await;
+                    let _ = client.disconnect().await;
+                    if let Some(server) = embedded_server {
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(2), server.disconnect()).await;
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(2), server.shutdown()).await;
+                    }
+                    if target_changed {
+                        continue;
+                    }
+                    bail!("Connection cancelled by disconnect");
                 }
-                continue;
+                *active_guard = Some(ActiveClient {
+                    mode: target.mode,
+                    endpoint: target.display_endpoint(),
+                    enabled_transports,
+                    client,
+                    scanning: scanning.clone(),
+                    embedded_server,
+                });
             }
 
             // Drain server/device events in background so the broadcast channel never lags and
             // scanning status stays accurate.
-            let scanning_bg = scanning.clone();
+            let scanning_bg = scanning;
             tokio::spawn(async move {
                 while let Some(ev) = events.next().await {
                     match ev {
@@ -827,19 +869,7 @@ impl HapticBridge for IntifaceBridge {
                 }
             });
 
-            let enabled_transports = match target.mode {
-                ServerMode::External => vec!["websocket-client".to_string()],
-                ServerMode::Embedded => target.embedded.enabled_transports(),
-            };
             *self.last_error.write().await = scan_error;
-            *self.active.lock().await = Some(ActiveClient {
-                mode: target.mode,
-                endpoint: target.display_endpoint(),
-                enabled_transports,
-                client,
-                scanning,
-                embedded_server,
-            });
             return Ok(());
         }
 
@@ -847,7 +877,11 @@ impl HapticBridge for IntifaceBridge {
     }
 
     async fn disconnect(&self) -> Result<()> {
-        let old = self.active.lock().await.take();
+        let old = {
+            let mut guard = self.active.lock().await;
+            self.disconnect_epoch.fetch_add(1, Ordering::SeqCst);
+            guard.take()
+        };
         if let Some(active) = old {
             active.scanning.store(false, Ordering::Relaxed);
             if active.client.connected() {
@@ -995,20 +1029,18 @@ impl HapticBridge for IntifaceBridge {
                 }
             }
 
-            if idx + 1 < steps.len() {
+            if idx + 1 < steps.len() && step.pause_ms > 0 {
                 let _ = device.stop().await;
-                if step.pause_ms > 0 {
-                    if *cancel.borrow() {
-                        cancelled = true;
-                        break;
-                    }
-                    tokio::select! {
-                        _ = sleep(Duration::from_millis(step.pause_ms)) => {}
-                        res = cancel.changed() => {
-                            if res.is_err() || *cancel.borrow() {
-                                cancelled = true;
-                                break;
-                            }
+                if *cancel.borrow() {
+                    cancelled = true;
+                    break;
+                }
+                tokio::select! {
+                    _ = sleep(Duration::from_millis(step.pause_ms)) => {}
+                    res = cancel.changed() => {
+                        if res.is_err() || *cancel.borrow() {
+                            cancelled = true;
+                            break;
                         }
                     }
                 }
@@ -1423,6 +1455,92 @@ mod tests {
         assert!(st.connected);
         assert_eq!(st.mode, ServerMode::Embedded);
         assert!(st.last_error.is_none());
+        bridge.disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_disconnect_during_slow_connect_never_leaves_bridge_connected() {
+        let (url, _cmd_rx) = spawn_mock_intiface_v4().await;
+        // Wrap a listener that delays the WebSocket handshake briefly so disconnect() lands mid-flight.
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        let target_addr = url.trim_start_matches("ws://").to_string();
+        let _proxy_task = tokio::spawn(async move {
+            if let Ok((mut inbound, _)) = proxy.accept().await {
+                sleep(Duration::from_millis(160)).await;
+                if let Ok(mut outbound) = tokio::net::TcpStream::connect(&target_addr).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            }
+        });
+
+        let bridge = Arc::new(IntifaceBridge::new(format!("ws://{proxy_addr}"), None));
+        let bg = bridge.clone();
+        let connect_task = tokio::spawn(async move { bg.connect().await });
+
+        sleep(Duration::from_millis(50)).await;
+        bridge.disconnect().await.unwrap();
+
+        let connect_res = connect_task.await.unwrap();
+        assert!(
+            connect_res.is_err(),
+            "in-flight connect must abort after explicit disconnect"
+        );
+        assert!(
+            !bridge.connected().await,
+            "bridge must remain disconnected after concurrent disconnect()"
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_pause_ramp_skips_intermediate_stop_and_nan_intensity_is_safe() {
+        // NaN intensity must clamp safely to 0.0 instead of propagating NaN.
+        let cmd = make_output_cmd(OutputType::Vibrate, f64::NAN);
+        match cmd {
+            ClientDeviceOutputCommand::Vibrate(ClientDeviceCommandValue::Percent(v)) => {
+                assert_eq!(v, 0.0);
+            }
+            other => panic!("unexpected output command: {other:?}"),
+        }
+
+        let (url, mut cmd_rx) = spawn_mock_intiface_v4().await;
+        let bridge = IntifaceBridge::new(url, Some("Lush".into()));
+        bridge.connect().await.unwrap();
+
+        let (_tx, cancel_rx) = watch::channel(false);
+        bridge
+            .play_pattern(
+                &[
+                    HapticStep {
+                        intensity: 0.3,
+                        duration_ms: 25,
+                        pause_ms: 0,
+                    },
+                    HapticStep {
+                        intensity: 0.8,
+                        duration_ms: 25,
+                        pause_ms: 0,
+                    },
+                ],
+                cancel_rx,
+            )
+            .await
+            .unwrap();
+
+        let mut seen = Vec::new();
+        while let Ok(Some(msg)) =
+            tokio::time::timeout(Duration::from_millis(150), cmd_rx.recv()).await
+        {
+            seen.push(msg);
+        }
+        assert_eq!(
+            seen.len(),
+            3,
+            "expected 2 OutputCmd + 1 final StopCmd, got {seen:?}"
+        );
+        assert!(seen[0].starts_with("OutputCmd:"));
+        assert!(seen[1].starts_with("OutputCmd:"));
+        assert_eq!(seen[2], "StopCmd");
         bridge.disconnect().await.unwrap();
     }
 }

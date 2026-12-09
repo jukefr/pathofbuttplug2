@@ -257,7 +257,7 @@ async fn run_main() -> Result<()> {
             let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
 
             if classic || yes || !is_tty {
-                let _report = run_classic_wizard(
+                let report = run_classic_wizard(
                     &config_path,
                     config,
                     yes,
@@ -265,6 +265,7 @@ async fn run_main() -> Result<()> {
                     mode_override,
                     server_mode_override,
                 )?;
+                let _ = try_reload_live_daemon(report.applied_config.http_port, &config_path).await;
                 Ok(())
             } else {
                 let listen_port = Some(config.http_port);
@@ -403,11 +404,10 @@ async fn run_main() -> Result<()> {
                 confidence: None,
             };
 
-            // If a matching local daemon is running in embedded mode, forward through HTTP so we
-            // share its already-connected Bluetooth device instead of fighting for the adapter.
-            if config.server_mode == ServerMode::Embedded
-                && let Some(result) =
-                    try_forward_event_to_live_daemon(config.http_port, &config_path, &event).await
+            // If a matching local daemon is running, forward through HTTP so we share its active
+            // Bluetooth adapter or single-client Intiface Central WebSocket connection cleanly.
+            if let Some(result) =
+                try_forward_event_to_live_daemon(config.http_port, &config_path, &event).await
             {
                 println!("{}", serde_json::to_string_pretty(&result)?);
                 if !result.accepted {
@@ -499,6 +499,10 @@ async fn run_main() -> Result<()> {
                 !headless && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
             let (mut config, is_first_run) = if use_tui {
                 let (cfg, existed) = load_config_without_creating(&config_path)?;
+                if existed && !config_path.exists() {
+                    // Persist migrated legacy `poe2-buttplug` or JSON config into the new path.
+                    save_config(&cfg, &config_path)?;
+                }
                 (cfg, !existed)
             } else {
                 (load_config(&config_path)?, false)
@@ -967,6 +971,27 @@ async fn try_forward_tier_test_to_live_daemon(
     resp.json::<TriggerResult>().await.ok()
 }
 
+async fn post_live_daemon_scan_start(http_port: u16) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let resp = client
+        .post(format!("http://127.0.0.1:{http_port}/bridge/scan/start"))
+        .send()
+        .await
+        .context("Failed to reach live pathofbuttplug2 daemon to start device scan")?;
+    let status = resp.status();
+    let body = resp.json::<serde_json::Value>().await.ok();
+    if !status.is_success() {
+        let detail = body
+            .as_ref()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()))
+            .unwrap_or("haptic server unavailable");
+        bail!("{detail}");
+    }
+    Ok(())
+}
+
 fn live_bridge_status(live_json: &serde_json::Value) -> Option<BridgeStatus> {
     serde_json::from_value(live_json.get("bridge")?.clone()).ok()
 }
@@ -1274,11 +1299,12 @@ async fn handle_server_command(config_path: &std::path::Path, action: ServerComm
         } => {
             let (config, _) = load_config_without_creating(config_path)?;
             let timeout_secs = timeout.clamp(1, 60);
-            let bt_probe = if config.server_mode == ServerMode::Embedded {
-                Some(probe_bluetooth_adapters().await)
-            } else {
-                None
-            };
+            let bt_probe =
+                if config.server_mode == ServerMode::Embedded && config.embedded.bluetooth_le {
+                    Some(probe_bluetooth_adapters().await)
+                } else {
+                    None
+                };
 
             let devices = scan_devices_once(config_path, &config, timeout_secs, !as_json).await?;
             if as_json {
@@ -1369,16 +1395,10 @@ async fn scan_devices_once(
         && live_br.mode == config.server_mode
     {
         let was_scanning = live_br.scanning;
+        post_live_daemon_scan_start(config.http_port).await?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(4))
             .build()?;
-        let _ = client
-            .post(format!(
-                "http://127.0.0.1:{}/bridge/scan/start",
-                config.http_port
-            ))
-            .send()
-            .await;
         if verbose {
             println!(
                 "Scanning via live daemon ({}) for up to {timeout_secs}s...",
@@ -1539,16 +1559,22 @@ async fn handle_pair_command(config_path: &std::path::Path, args: PairArgs) -> R
         let _ = br.start_scanning().await;
         Some(br)
     } else {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(4))
-            .build()?;
-        let _ = client
-            .post(format!(
-                "http://127.0.0.1:{}/bridge/scan/start",
-                config.http_port
-            ))
-            .send()
-            .await;
+        if let Err(err) = post_live_daemon_scan_start(config.http_port).await {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": false,
+                        "server_mode": config.server_mode,
+                        "bluetooth": bt_probe,
+                        "devices": [],
+                        "error": err.to_string(),
+                    }))?
+                );
+                std::process::exit(2);
+            }
+            return Err(err);
+        }
         None
     };
 
@@ -1581,7 +1607,7 @@ async fn handle_pair_command(config_path: &std::path::Path, args: PairArgs) -> R
                     printed_count = discovered.len();
                 }
 
-                if non_interactive {
+                if non_interactive || args.select.is_some() {
                     if find_matching_device(&discovered, args.select.as_deref()).is_some() {
                         break;
                     }
@@ -1611,18 +1637,11 @@ async fn handle_pair_command(config_path: &std::path::Path, args: PairArgs) -> R
             };
             if ans.eq_ignore_ascii_case("r") {
                 if let Some(ref br) = standalone_bridge {
-                    let _ = br.start_scanning().await;
-                } else if let Ok(client) = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(4))
-                    .build()
-                {
-                    let _ = client
-                        .post(format!(
-                            "http://127.0.0.1:{}/bridge/scan/start",
-                            config.http_port
-                        ))
-                        .send()
-                        .await;
+                    if let Err(err) = br.start_scanning().await {
+                        eprintln!("Rescan failed: {err}");
+                    }
+                } else if let Err(err) = post_live_daemon_scan_start(config.http_port).await {
+                    eprintln!("Rescan failed: {err}");
                 }
                 continue;
             }
@@ -1657,18 +1676,11 @@ async fn handle_pair_command(config_path: &std::path::Path, args: PairArgs) -> R
             }
             if input.eq_ignore_ascii_case("r") {
                 if let Some(ref br) = standalone_bridge {
-                    let _ = br.start_scanning().await;
-                } else if let Ok(client) = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(4))
-                    .build()
-                {
-                    let _ = client
-                        .post(format!(
-                            "http://127.0.0.1:{}/bridge/scan/start",
-                            config.http_port
-                        ))
-                        .send()
-                        .await;
+                    if let Err(err) = br.start_scanning().await {
+                        eprintln!("Rescan failed: {err}");
+                    }
+                } else if let Err(err) = post_live_daemon_scan_start(config.http_port).await {
+                    eprintln!("Rescan failed: {err}");
                 }
                 continue 'scan;
             }
@@ -2567,5 +2579,41 @@ mod tests {
         let status = json!({ "configPath": cfg1 });
         assert!(live_daemon_matches_config(&status, &cfg1));
         assert!(!live_daemon_matches_config(&status, &cfg2));
+    }
+
+    #[tokio::test]
+    async fn post_live_daemon_scan_start_surfaces_http_503_error_detail() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("cfg.toml");
+        // Point IntifaceBridge at an unreachable embedded config (0 transports) so /bridge/scan/start returns 503.
+        let mut cfg = AppConfig {
+            server_mode: ServerMode::Embedded,
+            ..Default::default()
+        };
+        cfg.embedded.bluetooth_le = false;
+        cfg.embedded.websocket_devices = false;
+        cfg.embedded.simulated_device = false;
+        save_config(&cfg, &cfg_path).unwrap();
+
+        let bridge: Arc<dyn HapticBridge> = Arc::new(IntifaceBridge::new_from_config(&cfg));
+        let service = Arc::new(LootHapticsService::new(bridge.clone(), cfg));
+        let router = build_router(HttpAppState {
+            config_path: cfg_path,
+            bridge,
+            service,
+            config_reload_tx: None,
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let err = post_live_daemon_scan_start(port).await.unwrap_err();
+        assert!(
+            err.to_string().contains("no transports enabled"),
+            "expected actionable 503 error, got: {err}"
+        );
+        server_task.abort();
     }
 }

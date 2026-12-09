@@ -316,9 +316,17 @@ impl WizardPlan {
     }
 
     pub fn refresh_existing_filters(&mut self) {
+        let had_existing = !self.existing_filters.is_empty();
         self.existing_filters = discover_existing_filter_files(&self.target_filter_dir);
         if self.existing_filter_idx >= self.existing_filters.len() {
             self.existing_filter_idx = 0;
+        }
+        if !had_existing
+            && !self.existing_filters.is_empty()
+            && self.detection.uses_audio_cues()
+            && self.filter_action == WizardFilterAction::StarterFilter
+        {
+            self.filter_action = WizardFilterAction::PatchExistingFilter;
         }
         self.ensure_valid_filter_action();
     }
@@ -395,7 +403,6 @@ pub fn execute_wizard_plan(
     } else if validate_intiface_url(&applied_config.intiface_url).is_err() {
         applied_config.intiface_url = AppConfig::default().intiface_url;
     }
-    save_config(&applied_config, config_path)?;
 
     let mut sounds_written = Vec::new();
     let mut watermarked_sounds = Vec::new();
@@ -568,6 +575,8 @@ pub fn execute_wizard_plan(
             ));
         }
     }
+
+    save_config(&applied_config, config_path)?;
 
     Ok(WizardExecutionReport {
         config_saved_path: config_path.to_path_buf(),
@@ -1167,5 +1176,45 @@ Show
             assert_eq!(expand_tilde_path("~/PoE2"), home.join("PoE2"));
             assert_eq!(expand_tilde_path("~"), home);
         }
+    }
+
+    #[test]
+    fn poe2_dir_override_with_existing_filter_upgrades_action_to_patch_and_atomic_save() {
+        let dir = tempdir().unwrap();
+        let custom_dir = dir.path().join("MyPoe2");
+        fs::create_dir_all(&custom_dir).unwrap();
+        let existing = custom_dir.join("NeverSink.filter");
+        fs::write(&existing, "Show\n    PlayAlertSound 6 300\n").unwrap();
+
+        let base = AppConfig::default();
+        let mut plan = WizardPlan::from_env_and_config(&WizardEnvironment::default(), &base);
+        assert_eq!(plan.filter_action, WizardFilterAction::StarterFilter);
+
+        plan.apply_overrides(&WizardStartupOverrides {
+            mode: Some(WizardDetectionChoice::Ultrasonic),
+            poe2_dir: Some(custom_dir.clone()),
+            server_mode: Some(ServerMode::Embedded),
+        });
+        assert_eq!(plan.filter_action, WizardFilterAction::PatchExistingFilter);
+        assert_eq!(plan.existing_filters, vec![existing]);
+
+        let cfg_path = dir.path().join("config.toml");
+        let report = execute_wizard_plan(&plan, &base, &cfg_path).unwrap();
+        assert_eq!(
+            report.filter_written,
+            Some(custom_dir.join("NeverSink_PathOfButtplug2.filter"))
+        );
+        assert_eq!(report.patched_blocks, 1);
+        assert!(cfg_path.exists());
+
+        // If filter directory creation fails (path points to a regular file), config.toml must NOT be created.
+        let blocker = dir.path().join("not_a_dir");
+        fs::write(&blocker, "file").unwrap();
+        let cfg_path_fail = dir.path().join("should_not_exist.toml");
+        let mut bad_plan = WizardPlan::from_env_and_config(&WizardEnvironment::default(), &base);
+        bad_plan.target_filter_dir = blocker;
+        bad_plan.filter_action = WizardFilterAction::StarterFilter;
+        assert!(execute_wizard_plan(&bad_plan, &base, &cfg_path_fail).is_err());
+        assert!(!cfg_path_fail.exists());
     }
 }

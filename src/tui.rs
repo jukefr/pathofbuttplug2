@@ -2834,7 +2834,7 @@ fn render_update_modal(frame: &mut Frame<'_>, area: Rect, state: &TuiState, them
         return;
     };
 
-    let width = area.width.saturating_sub(4).clamp(44, 68);
+    let width = area.width.saturating_sub(4).clamp(44, 68).min(area.width);
     let inner_w = width.saturating_sub(4) as usize;
     // Bound changelog bullets so buttons ALWAYS fit even on 80x24 terminals.
     let max_bullets = area.height.saturating_sub(11).clamp(2, 5) as usize;

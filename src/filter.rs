@@ -583,6 +583,39 @@ fn normalize_filter_for_patching(input: &str) -> String {
     out
 }
 
+fn line_requires_unique_rarity(code_lower: &str) -> bool {
+    let trimmed = code_lower.trim();
+    let Some(rest) = trimmed.strip_prefix("rarity") else {
+        return false;
+    };
+    if rest.is_empty()
+        || !rest.starts_with(|c: char| c.is_whitespace() || matches!(c, '=' | '!' | '<' | '>'))
+    {
+        return false;
+    }
+    let rest = rest.trim();
+    let value = if let Some(after) = rest.strip_prefix("==") {
+        after.trim()
+    } else if let Some(after) = rest.strip_prefix(">=") {
+        after.trim()
+    } else if rest.starts_with("!=")
+        || rest.starts_with("<=")
+        || rest.starts_with('<')
+        || rest.starts_with('>')
+    {
+        return false;
+    } else if let Some(after) = rest.strip_prefix('=') {
+        after.trim()
+    } else {
+        rest
+    };
+    value
+        .split_whitespace()
+        .next()
+        .map(|tok| tok.trim_matches('"') == "unique")
+        .unwrap_or(false)
+}
+
 fn infer_block_tier(block_lines: &[&str], directive: &SoundDirective) -> &'static str {
     let mut is_jackpot_text = false;
     let mut is_unique_text = false;
@@ -592,19 +625,21 @@ fn infer_block_tier(block_lines: &[&str], directive: &SoundDirective) -> &'stati
     for &line in block_lines {
         let lower = line.to_lowercase();
         let code_lower = strip_filter_comment(line).to_lowercase();
+        let is_negated = code_lower.contains("!=");
 
-        if code_lower.contains("mirror of kalandra")
-            || code_lower.contains("divine orb")
-            || code_lower.contains("perfect jeweller's orb")
-            || code_lower.contains("hinekora's lock")
+        if !is_negated
+            && (code_lower.contains("mirror of kalandra")
+                || code_lower.contains("divine orb")
+                || code_lower.contains("perfect jeweller's orb")
+                || code_lower.contains("hinekora's lock"))
             || lower.contains("$tier->t0")
         {
             is_jackpot_text = true;
         }
-        if code_lower.contains("rarity") && code_lower.contains("unique") {
+        if line_requires_unique_rarity(&code_lower) {
             is_unique_text = true;
         }
-        if code_lower.contains("waystone") {
+        if !is_negated && code_lower.contains("waystone") {
             is_waystone_text = true;
         }
         if lower.contains("$tier->t1") {
@@ -1241,5 +1276,56 @@ Minimal
             Some("unique")
         );
         assert_eq!(infer_tier_from_filename("MySounds/10_misc.mp3"), None);
+    }
+
+    #[test]
+    fn negated_rarity_and_class_conditions_never_misclassify_tiers() {
+        let sample = r#"
+Show # $type->currency $tier->t2
+    Rarity != Unique
+    Class == "Stackable Currency"
+    BaseType == "Exalted Orb"
+    PlayAlertSound 2 200
+
+Show # $type->equipment
+    Rarity < Unique
+    Class != "Waystones"
+    BaseType != "Divine Orb"
+    PlayAlertSound 4 180
+
+Show
+    Rarity <= Unique
+    PlayAlertSound 2 150
+
+Show
+    Rarity >= Unique
+    PlayAlertSound 1 250
+
+Show
+    Rarity Unique
+    PlayAlertSound 2 250
+
+Show
+    Rarity=Unique
+    PlayAlertSound 2 250
+"#;
+        let (patched, count, tier_counts) =
+            patch_filter_content(sample, Some("pob2"), &BTreeMap::new());
+        assert_eq!(count, 6);
+        assert_eq!(tier_counts.get("magic"), Some(&2));
+        assert_eq!(tier_counts.get("rare"), Some(&1));
+        assert_eq!(tier_counts.get("unique"), Some(&3));
+        assert!(patched.contains(
+            "Rarity != Unique\n    Class == \"Stackable Currency\"\n    BaseType == \"Exalted Orb\"\n    # pob2-orig: PlayAlertSound 2 200\n    CustomAlertSound \"pob2/3magic.wav\" 200"
+        ));
+        assert!(patched.contains(
+            "Rarity < Unique\n    Class != \"Waystones\"\n    BaseType != \"Divine Orb\"\n    # pob2-orig: PlayAlertSound 4 180\n    CustomAlertSound \"pob2/4maps.wav\" 180"
+        ));
+        assert!(patched.contains(
+            "Rarity <= Unique\n    # pob2-orig: PlayAlertSound 2 150\n    CustomAlertSound \"pob2/3magic.wav\" 150"
+        ));
+        assert!(patched.contains(
+            "Rarity >= Unique\n    # pob2-orig: PlayAlertSound 1 250\n    CustomAlertSound \"pob2/5uniques.wav\" 250"
+        ));
     }
 }

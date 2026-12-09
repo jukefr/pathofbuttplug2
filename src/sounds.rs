@@ -116,7 +116,11 @@ pub fn render_signature_samples(
     let default_tone_samples = ((sample_rate as u64 * tone_ms as u64) / 1000).max(1) as usize;
     let pause_samples = ((sample_rate as u64 * pause_ms as u64) / 1000) as usize;
     let fade_samples = ((sample_rate as u64 * 7) / 1000).max(1) as usize;
-    let amp = amplitude.clamp(0.01, 0.95);
+    let amp = if amplitude.is_finite() {
+        amplitude.clamp(0.01, 0.95)
+    } else {
+        0.25
+    };
 
     let mut samples = vec![0.0_f32; lead_in];
 
@@ -377,6 +381,9 @@ pub fn embed_watermark(
     let (src_sr, raw_mono) = decode_audio_to_mono_f32(input_path)?;
     let mut host = resample_linear(&raw_mono, src_sr, target_sr);
 
+    if !watermark_amplitude.is_finite() {
+        bail!("Watermark amplitude must be a finite number between 0.05 and 0.60");
+    }
     let wm_amp = watermark_amplitude.clamp(0.05, 0.6);
     let cue = render_signature_samples(&sig, target_sr, 68, 28, wm_amp);
     if host.len() < cue.len() {
@@ -479,5 +486,20 @@ mod tests {
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].tier, "jackpot");
         assert_eq!(matches[0].band, DetectionBand::Ultrasonic);
+
+        // Non-finite amplitude must be rejected cleanly instead of writing NaN samples.
+        let bad_out = dir.path().join("bad.wav");
+        assert!(
+            embed_watermark(
+                &cfg,
+                &host_wav,
+                "jackpot",
+                SoundMode::Ultrasonic,
+                &bad_out,
+                f32::NAN,
+            )
+            .is_err()
+        );
+        assert!(!bad_out.exists());
     }
 }
