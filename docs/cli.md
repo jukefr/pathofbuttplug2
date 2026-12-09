@@ -3,54 +3,81 @@
 ## CLI commands
 
 ```bash
-poe2-buttplug                                      # unified TUI dashboard (audio + log + HTTP + Intiface)
-poe2-buttplug run --headless                       # unified mode with JSON stdout instead of TUI
-poe2-buttplug serve --port 36401                   # local HTTP bridge server only
-poe2-buttplug detect --mode all                    # headless audio + Client.txt + screen detection
-poe2-buttplug detect --mode screen --dry-run       # test silent screen box detection without Intiface
-poe2-buttplug sounds --out-dir ./sounds            # generate lossless WAV dual-tone cue pack
-poe2-buttplug sounds --mode ultrasonic             # generate stealth 16.3-19.0 kHz WAV cue pack
-poe2-buttplug sounds --install-poe2                # generate and copy cues into your PoE2 filter folder
-poe2-buttplug embed -i tink.mp3 -t jackpot -o 6jackpot.wav
-poe2-buttplug filter --mode audio --install-poe2   # write PathOfButtplug2.filter into PoE2 filter folder
-poe2-buttplug test-audio ./sounds/6jackpot.wav --noise 0.30
-poe2-buttplug emit --tier rare                     # trigger a tier manually
-poe2-buttplug devices                              # list audio sources, PoE2 logs, and filter folders
-poe2-buttplug status                               # print config, bridge status, and service state
-poe2-buttplug config --toml                        # print resolved TOML config
-poe2-buttplug update                               # download, verify SHA-256, and install latest release
-poe2-buttplug completions bash                     # also zsh, fish, powershell
+pathofbuttplug2                                      # unified TUI dashboard (opens Setup Wizard on first launch)
+pathofbuttplug2 wizard                               # interactive Setup Wizard (TUI modal; alias: --init, setup)
+pathofbuttplug2 wizard --classic                     # plain-terminal prompt wizard (headless / SSH)
+pathofbuttplug2 wizard --yes --mode ultrasonic       # non-interactive setup using auto-detected PoE2 paths
+pathofbuttplug2 pair                                 # scan, pair, test, and save a haptic device (alias: scan)
+pathofbuttplug2 pair --embedded                      # enable built-in Buttplug server and pair over Bluetooth LE
+pathofbuttplug2 server status                        # show server mode, transports, Bluetooth adapter probe & toys (aliases: bridge, intiface)
+pathofbuttplug2 server mode embedded                 # switch to built-in Buttplug server (or `external --url ws://...`)
+pathofbuttplug2 server config --bluetooth true --websocket-devices false
+pathofbuttplug2 server devices                       # scan and list discovered devices
+pathofbuttplug2 server select "Lovense Lush"         # set preferred device (or `--clear` for auto-pick)
+pathofbuttplug2 vibes                                # list all vibration tiers, sparklines, and safety limits
+pathofbuttplug2 vibes presets                        # list built-in vibration presets
+pathofbuttplug2 vibes set rare --steps "40%:100:30,80%:150" --cooldown 900
+pathofbuttplug2 vibes set jackpot --preset jackpot   # apply a built-in pattern preset
+pathofbuttplug2 vibes set trash --disable            # mute a specific tier
+pathofbuttplug2 vibes safety --feel balanced         # apply Gentle / Balanced / Intense feel (or --max-intensity / --intensity-scale)
+pathofbuttplug2 vibes test rare                      # test-fire a tier pattern immediately (built-in server or Intiface)
+pathofbuttplug2 vibes reset --all                    # restore default vibration patterns & safety settings
+pathofbuttplug2 run --headless                       # unified mode with JSON stdout instead of TUI
+pathofbuttplug2 serve --port 36401                   # local HTTP bridge server only
+pathofbuttplug2 detect --mode all                    # headless audio + Client.txt + screen detection
+pathofbuttplug2 detect --mode screen --dry-run       # test silent screen box detection without Intiface
+pathofbuttplug2 sounds --out-dir ./sounds            # generate lossless WAV dual-tone cue pack
+pathofbuttplug2 sounds --mode ultrasonic             # generate stealth 16.3-19.0 kHz WAV cue pack
+pathofbuttplug2 sounds --install-poe2                # generate and copy cues into your PoE2 filter folder
+pathofbuttplug2 embed -i tink.mp3 -t jackpot -o 6jackpot.wav
+pathofbuttplug2 filter --mode audio --install-poe2   # write PathOfButtplug2.filter into PoE2 filter folder
+pathofbuttplug2 filter --patch NeverSink.filter      # safely clone & patch an existing .filter (adds --watermark-custom for custom sounds)
+pathofbuttplug2 test-audio ./sounds/6jackpot.wav --noise 0.30
+pathofbuttplug2 emit --tier rare                     # trigger a tier manually
+pathofbuttplug2 devices                              # list audio sources, PoE2 logs, and filter folders
+pathofbuttplug2 status                               # print config, bridge status, and service state
+pathofbuttplug2 config --toml                        # print resolved TOML config
+pathofbuttplug2 update                               # download, verify SHA-256, and install latest release
+pathofbuttplug2 completions bash                     # also zsh, fish, powershell
 ```
 
 ## Wiring up your Path of Exile 2 loot filter
 
+The fastest way is running the guided Setup Wizard (auto-opens on first launch, or run `pathofbuttplug2 wizard`, or press `w` inside the TUI). It auto-detects your PoE2 filter folder and existing `.filter` files (such as NeverSink/FilterBlade), installs lossless audible or ultrasonic WAV cues, optionally watermarks your existing custom sounds, writes or safely clones & patches your `.filter` file, and verifies all generated WAV cues offline with the DSP detector.
+
+Or run the steps manually:
+
 1. Generate the cue pack (audible or ultrasonic) and install it into your PoE2 filter folder:
    ```bash
-   poe2-buttplug sounds --mode audible --install-poe2
+   pathofbuttplug2 sounds --mode audible --install-poe2
    ```
    To keep your own FilterBlade or NeverSink sounds instead, watermark each file with an ultrasonic tag:
    ```bash
-   poe2-buttplug embed --input DivineOrb.mp3 --tier jackpot --output 6jackpot.wav
+   pathofbuttplug2 embed --input DivineOrb.mp3 --tier jackpot --output 6jackpot.wav
    ```
 2. Generate a starter `.filter` file (automatically pointing to `pob2/*.wav` to match `sounds --install-poe2`), or copy its `CustomAlertSound` lines into your existing `.filter`:
    ```bash
-   poe2-buttplug filter --mode audio --install-poe2
+   pathofbuttplug2 filter --mode audio --install-poe2
    ```
 3. Verify offline before entering a map:
    ```bash
-   poe2-buttplug test-audio ./sounds/6jackpot.wav --noise 0.30
+   pathofbuttplug2 test-audio ./sounds/6jackpot.wav --noise 0.30
    ```
-4. Reload the filter inside Path of Exile 2 (Options -> Game -> Item Filter), start Intiface Central, and run `poe2-buttplug`.
+4. Reload the filter inside Path of Exile 2 (Options -> Game -> Item Filter), pair a toy with `pathofbuttplug2 pair --embedded` (or start Intiface Central), and run `pathofbuttplug2`.
 
 ## HTTP endpoints
 
-When running `serve` or `run` (unless `--no-http` is set), `poe2-buttplug` listens on `127.0.0.1:36401` by default:
+When running `serve` or `run` (unless `--no-http` is set), `pathofbuttplug2` listens on `127.0.0.1:36401` by default:
 
 - `GET /`: Route overview and version.
 - `GET /health`: Liveness check (`{"ok": true}`).
-- `GET /status`: Active config, Intiface connection and device status, and trigger counters.
+- `GET /status`: Active config, haptic server connection and device status, and trigger counters.
 - `GET /config`: Active configuration JSON.
+- `POST /config/reload`: Reload configuration from disk, hot-reloading detectors, TUI state, and haptic server target live.
 - `GET /events`: Recent trigger history (up to 200 entries).
-- `POST /event`: Trigger a tier with `{"tier": "rare", "label": "Waystone", "source": "http"}`. Returns `202` when accepted, `409` if cancelled by emergency stop, `429` when cooling down or another tier is active, `422` for unknown tiers, and `503` when Intiface has no device ready.
+- `POST /event`: Trigger a tier with `{"tier": "rare", "label": "Waystone", "source": "http"}`. Returns `202` when accepted, `409` if cancelled by emergency stop, `429` when cooling down or another tier is active, `422` for unknown tiers, and `503` when no haptic device is ready.
 - `POST /stop`: Emergency stop all connected devices immediately.
-- `POST /intiface/connect` and `POST /intiface/disconnect`: Manage the Intiface WebSocket connection.
+- `POST /intiface/connect` and `POST /intiface/disconnect`: Connect or disconnect the active haptic server (external Intiface Central or built-in Buttplug server).
+- `POST /bridge/scan/start` and `POST /bridge/scan/stop`: Start/restart or stop device scanning.
+- `POST /bridge/select`: Update and persist preferred device name (`{"device_name": "Lovense Lush"}` or `{"device_name": null}` for auto-pick).
+- `POST /bridge/test`: Send a gentle safety-clamped confirmation pulse, or pass `{"tier": "rare"}` to preview a configured tier pattern (ignores tier cooldowns and disabled tiers while enforcing safety caps).

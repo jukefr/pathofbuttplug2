@@ -4,7 +4,7 @@ Path of Exile 2 has no public drop API, and Grinding Gear Games does not write g
 
 ## Comparison
 
-| Method | Detects ground loot | Off-screen drops | Linux and Windows | Status in poe2-buttplug |
+| Method | Detects ground loot | Off-screen drops | Linux and Windows | Status in pathofbuttplug2 |
 | --- | --- | --- | --- | --- |
 | Dual-tone audio cues (`audible`) | Yes | Yes | Yes | Built in (default) |
 | Ultrasonic WAV cues or watermarks (`ultrasonic`) | Yes | Yes | Yes | Built in |
@@ -18,26 +18,26 @@ Path of Exile 2 has no public drop API, and Grinding Gear Games does not write g
 
 Path of Exile 2 evaluates your `.filter` rules inside the game client and fires `CustomAlertSound` whenever a matching item drops anywhere in your network bubble, including off-screen kills.
 
-Older single-tone scripts missed drops or misfired during loud combat because they ran unwindowed non-overlapping frames across desktop-wide audio with no noise floor comparison and no timeout on partial sequences. `poe2-buttplug` fixes those failure modes:
+Older single-tone scripts missed drops or misfired during loud combat because they ran unwindowed non-overlapping frames across desktop-wide audio with no noise floor comparison and no timeout on partial sequences. `pathofbuttplug2` fixes those failure modes:
 
 - Overlapping Hann-windowed Goertzel analysis runs at 75% overlap (~5 ms hops at 48 kHz), so short 65 ms cues cannot slip between frame boundaries.
 - Flanking guard-band SNR compares each target frequency against nearby noise bins (+/- 135 Hz audible, +/- 185 Hz ultrasonic). Broadband combat explosions, speech, and music raise both target and guard bins together and get ignored, while narrowband cues stand out even at -10 dB beneath game audio.
 - Dual-tone chord pairs (two non-harmonic frequencies per step, suffix-free across all six tiers) cut false positives compared to single tones.
 - Partial sequences expire automatically after 420 ms between steps or 1.8 s total, so stray sounds minutes apart can never stitch together into a match.
-- Per-application audio isolation targets Path of Exile 2 directly when available: WASAPI Application Process Loopback on Windows 10/11 and PipeWire application stream capture on Linux, falling back to the default system output loopback.
+- Native in-app per-application audio isolation targets Path of Exile 2 directly when available: WASAPI Application Process Loopback on Windows 10/11 and pure-Rust native PipeWire (`pipewire-pulse`) / PulseAudio Unix socket capture on Linux (zero external `parec`, `pw-record`, `pactl`, or `pw-dump` dependencies), falling back to the default system output loopback.
 
 ### Stealth ultrasonic cues and watermarking existing filter sounds
 
 If you do not want to hear extra chimes, you have two options:
 
-1. Generate lossless ultrasonic `.wav` cues (`16.3 kHz` to `19.0 kHz`) with `poe2-buttplug sounds --mode ultrasonic`. Because PoE2 plays uncompressed `.wav` files directly without MP3 low-pass filtering, those frequencies stay intact on wired audio devices and USB DACs while sitting above normal game SFX (note: some Bluetooth A2DP headsets roll off frequencies above ~15-16 kHz, in which case `audible` mode is recommended).
-2. Keep your existing NeverSink or FilterBlade drop sounds and embed an ultrasonic watermark directly into them with `poe2-buttplug embed --input DivineOrb.mp3 --tier jackpot --output 6jackpot.wav`. Both audible and ultrasonic bands run simultaneously by default (`dual_band = true`).
+1. Generate lossless ultrasonic `.wav` cues (`16.3 kHz` to `19.0 kHz`) with `pathofbuttplug2 sounds --mode ultrasonic`. Because PoE2 plays uncompressed `.wav` files directly without MP3 low-pass filtering, those frequencies stay intact on wired audio devices and USB DACs while sitting above normal game SFX (note: some Bluetooth A2DP headsets roll off frequencies above ~15-16 kHz, in which case `audible` mode is recommended).
+2. Keep your existing NeverSink or FilterBlade drop sounds and embed an ultrasonic watermark directly into them with `pathofbuttplug2 embed --input DivineOrb.mp3 --tier jackpot --output 6jackpot.wav`. Both audible and ultrasonic bands run simultaneously by default (`dual_band = true`).
 
 ## Silent alternative: screen RGB loot-label detection
 
-If you want ground loot detection with game audio muted or no audio loopback at all, `poe2-buttplug` includes an experimental `screen` mode.
+If you want ground loot detection with game audio muted or no audio loopback at all, `pathofbuttplug2` includes an experimental `screen` mode.
 
-In a PoE2 `.filter` file, each tier can use a distinct `SetBorderColor` and `SetBackgroundColor` pair (`poe2-buttplug filter --mode screen` generates them). The scanner captures frames at 4 Hz (configurable via `screen.interval_ms`), matches rectangular label borders filled with the matching background color, and tracks visible box counts per tier so an unpicked item sitting on the ground only triggers once when it drops (or when another item of that tier drops).
+In a PoE2 `.filter` file, each tier can use a distinct `SetBorderColor` and `SetBackgroundColor` pair (`pathofbuttplug2 filter --mode screen` generates them). The scanner captures frames at 4 Hz (configurable via `screen.interval_ms`), matches rectangular label borders filled with the matching background color, and tracks visible box counts per tier so an unpicked item sitting on the ground only triggers once when it drops (or when another item of that tier drops).
 
 Known limits of screen detection:
 
@@ -50,7 +50,7 @@ Known limits of screen detection:
 
 `Client.txt` never records ground item drops, so it cannot replace audio or screen detection for loot. It does record deaths (`has been slain`), level ups (`is now level N`), incoming whispers (`@From`), and area transitions (`You have entered ...`).
 
-`poe2-buttplug` tails `Client.txt` alongside loot detection (auto-discovering Windows Steam/Standalone/Epic and Linux Steam/Proton installs via `libraryfolders.vdf`), seeks to EOF on launch so old lines never replay, and handles log truncation cleanly.
+`pathofbuttplug2` tails `Client.txt` alongside loot detection (auto-discovering Windows Steam/Standalone/Epic and Linux Steam/Proton installs via `libraryfolders.vdf`), seeks to EOF on launch so old lines never replay, and handles log truncation cleanly.
 
 ## Why other approaches are not used
 

@@ -1,9 +1,9 @@
 ---
 name: release
-description: Cuts, tags, publishes, and verifies a GitHub Release for poe2-buttplug (Cargo.toml, Cargo.lock, .github/workflows/release.yml, Linux musl, Windows MSVC, SHA256SUMS.txt). Use when bumping versions, pushing v* tags, editing GitHub release notes, or validating published release assets and installers.
+description: Cuts, tags, publishes, and verifies a GitHub Release for pathofbuttplug2 (Cargo.toml, Cargo.lock, .github/workflows/release.yml, Linux musl, Windows MSVC, SHA256SUMS.txt). Use when bumping versions, pushing v* tags, editing GitHub release notes, or validating published release assets and installers.
 ---
 
-# Release Workflow for `poe2-buttplug`
+# Release Workflow for `pathofbuttplug2`
 
 ## 1. Bump version and verify locally
 
@@ -46,11 +46,11 @@ Download the live release assets into a temporary directory and confirm checksum
 tmp="$(mktemp -d)" && trap 'rm -rf "$tmp"' EXIT
 gh release download vX.Y.Z --dir "$tmp"
 (cd "$tmp" && sha256sum -c SHA256SUMS.txt)
-tar -xzf "$tmp/poe2-buttplug-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz" -C "$tmp"
-"$tmp/poe2-buttplug" --version
-! readelf -lW "$tmp/poe2-buttplug" | grep -q INTERP
-! readelf -dW "$tmp/poe2-buttplug" | grep -q NEEDED
-unzip -l "$tmp/poe2-buttplug-vX.Y.Z-x86_64-pc-windows-msvc.zip"
-POE2_BUTTPLUG_INSTALL_DIR="$tmp/inst" sh ./install.sh
-"$tmp/inst/poe2-buttplug" --version
+tar -xzf "$tmp/pathofbuttplug2-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz" -C "$tmp"
+"$tmp/pathofbuttplug2" --version
+! readelf -lW "$tmp/pathofbuttplug2" | grep -q INTERP
+! readelf -dW "$tmp/pathofbuttplug2" | grep -q NEEDED
+unzip -l "$tmp/pathofbuttplug2-vX.Y.Z-x86_64-pc-windows-msvc.zip"
+PATHOFBUTTPLUG2_INSTALL_DIR="$tmp/inst" sh ./install.sh
+"$tmp/inst/pathofbuttplug2" --version
 ```

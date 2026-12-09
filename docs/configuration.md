@@ -1,21 +1,31 @@
 # Configuration and TUI controls
 
-`poe2-buttplug` stores its configuration as versioned TOML in the platform config directory:
+`pathofbuttplug2` stores its configuration as versioned TOML in the platform config directory:
 
-- Linux: `~/.config/poe2-buttplug/config.toml` (respects `XDG_CONFIG_HOME`)
-- Windows: `%APPDATA%\poe2-buttplug\config.toml`
+- Linux: `~/.config/pathofbuttplug2/config.toml` (respects `XDG_CONFIG_HOME`)
+- Windows: `%APPDATA%\pathofbuttplug2\config.toml`
 
-If a legacy v0.1 `config.json` exists in that folder, `poe2-buttplug` reads and migrates it into `config.toml` automatically, including `audioSource`, custom tier patterns, and legacy single-tone signatures.
+If a previous `poe2-buttplug` `config.toml` or legacy v0.1 `config.json` exists, `pathofbuttplug2` reads and migrates it into `config.toml` automatically, including `audioSource`, custom tier patterns, and legacy single-tone signatures.
 
-You can pass `--config <path>` (or set `POE2_BUTTPLUG_CONFIG`) to use a different file.
+You can pass `--config <path>` (or set `PATHOFBUTTPLUG2_CONFIG`) to use a different file.
 
 ## Example `config.toml`
 
 ```toml
 schema_version = 1
+server_mode = "external" # or "embedded" for the built-in Buttplug v4 server
 intiface_url = "ws://127.0.0.1:12345"
 http_port = 36401
 theme = "adaptive"
+
+[embedded]
+bluetooth_le = true
+websocket_devices = false
+device_websocket_port = 54817
+websocket_listen_all = false
+simulated_device = false
+# device_config_path = "/path/to/buttplug-device-config-v5.json"
+# user_device_config_path = "/path/to/user-device-config.json"
 
 [safety]
 max_intensity = 1.0
@@ -44,10 +54,10 @@ interval_ms = 250
 
 ## Audio source values
 
-- `"auto"` (default): Targets Path of Exile 2's own audio stream when available (WASAPI Application Process Loopback on Windows 10/11, PipeWire application stream node on Linux), falling back to the default system playback loopback.
-- `"default"`: Captures the system default output monitor (`@DEFAULT_MONITOR@` on Linux, default render loopback on Windows).
-- `"process:<name>"`: Targets a specific process name (for example `"process:PathOfExile"`).
-- Exact monitor or device name: Run `poe2-buttplug devices` to list available names on your machine.
+- `"auto"` (default): Targets Path of Exile 2's own audio stream when available (WASAPI Application Process Loopback on Windows 10/11, native PipeWire/PulseAudio per-stream capture on Linux), falling back to the default system playback loopback and automatically reattaching when PoE2 starts or your default output changes.
+- `"default"`: Captures the system default output monitor (native PipeWire/PulseAudio default sink monitor on Linux, default render loopback on Windows).
+- `"process:<name>"`: Targets a specific process or audio stream name (for example `"process:PathOfExile"`).
+- Exact monitor, device, or stream ID (`source:<id>`, `sink-input:<id>`, `wasapi:<idx>`, `pid:<pid>`): Run `pathofbuttplug2 devices` to list available names on your machine.
 
 ## Safety and priority settings
 
@@ -56,7 +66,9 @@ interval_ms = 250
 - `safety.preempt_higher_priority`: When `true`, a higher-priority drop (such as `jackpot`, priority 10) cancels an in-progress lower-priority pattern (such as `trash`, priority 1) immediately instead of waiting or skipping.
 - Failed bridge writes never consume a tier's cooldown.
 
-## Built-in tiers
+## Built-in tiers and configurable vibrations
+
+Every tier supports `enabled`, `priority`, `cooldown_ms`, and an editable sequence of `steps` (`intensity`, `duration_ms`, `pause_ms`). You can edit patterns live inside the TUI (`v` or `Ctrl+,` -> `Vibrations` tab) with sparkline previews, built-in presets (`tap`, `double-tap`, `ramp`, `heartbeat`, `rumble`, `wave`, `jackpot`), live preview (`t`), and instant hot-reload, or from the CLI via `pathofbuttplug2 vibes`.
 
 Loot tiers (each ships with dual-tone audible, ultrasonic, and screen color signatures):
 
@@ -76,14 +88,17 @@ Optional `Client.txt` game event tiers:
 
 ## TUI controls and themes
 
-Running `poe2-buttplug` in an interactive terminal opens the fullscreen dashboard:
+Running `pathofbuttplug2` in an interactive terminal opens the fullscreen dashboard:
 
 | Key | Action |
 | --- | --- |
 | `1` through `6` | Test tiers `trash` through `jackpot` |
+| `d` or `F4` | Open Devices & Pairing modal (switch Built-in Server / Intiface Central, scan `s`, pair/select `Enter`, test `t`, auto-pick `c`) |
+| `v` | Open Vibration Editor (per-tier enable/disable, steps, intensity/duration/pause, presets, live test `t`) |
+| `w` or `F3` | Open Setup Wizard (auto-detects PoE2 folder, installs WAV cues, generates or safely clones & patches existing `.filter` files, runs offline DSP self-test) |
 | `Space` or `x` | Emergency stop all connected devices |
-| `r` | Reconnect to Intiface Central |
-| `Ctrl+,`, `Alt+,`, or `F2` | Open Settings modal with live theme preview (`s` saves atomically and hot-reloads detectors live, `Esc` rolls back) |
+| `r` | Reconnect / restart active haptic server |
+| `Ctrl+,`, `Alt+,`, or `F2` | Open Settings modal (`General`, `Vibrations`, `Detectors` tabs with live theme preview; `s` saves atomically and hot-reloads live, `Esc` rolls back) |
 | `Ctrl+U` | Open update confirmation modal when a newer GitHub release is found |
 | `Up`/`Down`, `PageUp`/`PageDown`, mouse wheel | Scroll event history without yanking back to bottom on new events |
 | `q` or `Ctrl+C` | Stop all devices and exit cleanly |
