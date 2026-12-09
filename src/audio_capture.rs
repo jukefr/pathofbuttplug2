@@ -1,8 +1,8 @@
 #[cfg(windows)]
 use anyhow::Context;
+use anyhow::Result;
 #[cfg(target_os = "linux")]
 use anyhow::bail;
-use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
@@ -83,7 +83,9 @@ pub fn spawn_audio_capture(
                 backend: "unsupported".into(),
                 source: "none".into(),
                 sample_rate: 48_000,
-                last_error: Some("Loopback audio capture is supported on Linux and Windows.".into()),
+                last_error: Some(
+                    "Loopback audio capture is supported on Linux and Windows.".into(),
+                ),
             });
         })
     }
@@ -181,6 +183,70 @@ pub fn decode_pcm32le_to_mono(bytes: &[u8], channels: usize) -> Vec<f32> {
         out.push(acc * inv);
     }
     out
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LivenessAction {
+    Continue,
+    Reattach,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+struct CaptureLivenessMonitor {
+    interval: std::time::Duration,
+    last_checked: std::time::Instant,
+    watched_pid: Option<u32>,
+    tracked_default_device_id: Option<String>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl CaptureLivenessMonitor {
+    fn new(
+        interval: std::time::Duration,
+        now: std::time::Instant,
+        watched_pid: Option<u32>,
+        tracked_default_device_id: Option<String>,
+    ) -> Self {
+        Self {
+            interval,
+            last_checked: now,
+            watched_pid,
+            tracked_default_device_id,
+        }
+    }
+
+    fn poll<F, G>(
+        &mut self,
+        now: std::time::Instant,
+        is_pid_alive: F,
+        current_default_device_id: G,
+    ) -> LivenessAction
+    where
+        F: FnOnce(u32) -> bool,
+        G: FnOnce() -> Option<String>,
+    {
+        if self.watched_pid.is_none() && self.tracked_default_device_id.is_none() {
+            return LivenessAction::Continue;
+        }
+        if now.saturating_duration_since(self.last_checked) < self.interval {
+            return LivenessAction::Continue;
+        }
+        self.last_checked = now;
+
+        if let Some(pid) = self.watched_pid
+            && !is_pid_alive(pid)
+        {
+            return LivenessAction::Reattach;
+        }
+        if let Some(ref old_id) = self.tracked_default_device_id
+            && let Some(cur_id) = current_default_device_id()
+            && &cur_id != old_id
+        {
+            return LivenessAction::Reattach;
+        }
+        LivenessAction::Continue
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -302,7 +368,8 @@ mod linux {
             return (None, "@DEFAULT_MONITOR@".into());
         }
         if req.eq_ignore_ascii_case("auto") {
-            if let Some((node_id, _)) = find_pipewire_app_streams("pathofexile").into_iter().next() {
+            if let Some((node_id, _)) = find_pipewire_app_streams("pathofexile").into_iter().next()
+            {
                 return (Some(node_id), "@DEFAULT_MONITOR@".into());
             }
             return (None, "@DEFAULT_MONITOR@".into());
@@ -565,12 +632,18 @@ mod windows_wasapi {
         lower.starts_with("pathofexile") && lower.ends_with(".exe")
     }
 
-    fn is_pid_alive(pid: u32) -> bool {
+    pub(super) fn is_pid_alive(pid: u32) -> bool {
         let refreshes = RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing());
         let Ok(system) = System::new_with_specifics(refreshes) else {
             return true;
         };
         system.process(Pid::from_u32(pid)).is_some()
+    }
+
+    fn current_default_render_device_id() -> Option<String> {
+        let enumerator = DeviceEnumerator::new().ok()?;
+        let dev = enumerator.get_default_device(Direction::Render).ok()?;
+        dev.get_id().ok()
     }
 
     pub fn list_sources() -> Vec<AudioSourceInfo> {
@@ -724,8 +797,14 @@ mod windows_wasapi {
 
         let mut channels = 2usize;
         let mut sample_rate = preferred_sample_rate.max(44_100);
-        let desired_format =
-            WaveFormat::new(32, 32, SampleType::Float, sample_rate as usize, channels, None);
+        let desired_format = WaveFormat::new(
+            32,
+            32,
+            SampleType::Float,
+            sample_rate as usize,
+            channels,
+            None,
+        );
         let mut blockalign = desired_format.get_blockalign() as usize;
         let mut captured_fmt = CapturedFormat::Float32;
 
@@ -793,9 +872,9 @@ mod windows_wasapi {
                     }
                     found.context(format!("No Windows output audio device matching '{req}'"))?
                 } else {
-                    let dev = enumerator
-                        .get_default_device(Direction::Render)
-                        .context("Failed to get default Windows playback device for WASAPI loopback")?;
+                    let dev = enumerator.get_default_device(Direction::Render).context(
+                        "Failed to get default Windows playback device for WASAPI loopback",
+                    )?;
                     tracked_default_device_id = dev.get_id().ok();
                     dev
                 };
@@ -823,9 +902,9 @@ mod windows_wasapi {
                 } else {
                     // Fallback: re-activate and capture using the endpoint's exact native mix format
                     // (handles surround 5.1/7.1, 44.1/96/192 kHz, or drivers rejecting AUTOCONVERTPCM).
-                    let mut native_client = device
-                        .get_iaudioclient()
-                        .context("Failed to re-activate WASAPI IAudioClient for mixformat fallback")?;
+                    let mut native_client = device.get_iaudioclient().context(
+                        "Failed to re-activate WASAPI IAudioClient for mixformat fallback",
+                    )?;
                     let mix = native_client
                         .get_mixformat()
                         .context("Failed to query WASAPI native mix format")?;
@@ -845,7 +924,9 @@ mod windows_wasapi {
                     };
                     native_client
                         .initialize_client(&mix, Direction::Capture, native_mode, None)
-                        .context("Failed to initialize WASAPI loopback client with native mix format")?;
+                        .context(
+                            "Failed to initialize WASAPI loopback client with native mix format",
+                        )?;
                     native_client
                 }
             }
@@ -875,9 +956,15 @@ mod windows_wasapi {
             last_error: None,
         });
 
+        const LIVENESS_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
         let mut sample_queue = VecDeque::<u8>::with_capacity(blockalign * 4096);
         let mut idle_ms: u64 = 0;
-        let mut liveness_check_ms: u64 = 0;
+        let mut liveness = CaptureLivenessMonitor::new(
+            LIVENESS_CHECK_INTERVAL,
+            std::time::Instant::now(),
+            watched_pid,
+            tracked_default_device_id,
+        );
 
         while !stop_flag.load(Ordering::Relaxed) {
             let step_ms: u64 = if let Some(ref h_event) = maybe_event {
@@ -908,7 +995,6 @@ mod windows_wasapi {
             let usable = sample_queue.len() - (sample_queue.len() % blockalign);
             if usable > 0 {
                 idle_ms = 0;
-                liveness_check_ms = 0;
                 let bytes: Vec<u8> = sample_queue.drain(..usable).collect();
                 let mono = decode_captured(&bytes, channels, captured_fmt);
                 let _ = tx.try_send(AudioChunk {
@@ -917,7 +1003,6 @@ mod windows_wasapi {
                 });
             } else if !read_any_packet {
                 idle_ms += step_ms.max(12);
-                liveness_check_ms += step_ms.max(12);
 
                 // Push 50 ms of silence when idle so DSP virtual clock advances and expires stale sequences.
                 if idle_ms >= 50 {
@@ -930,26 +1015,19 @@ mod windows_wasapi {
                         });
                     }
                 }
+            }
 
-                // Every ~2s while idle, check if a watched PoE2 PID exited or the default audio device changed.
-                if liveness_check_ms >= 2_000 {
-                    liveness_check_ms = 0;
-                    if let Some(pid) = watched_pid
-                        && !is_pid_alive(pid)
-                    {
-                        let _ = audio_client.stop_stream();
-                        return Ok(());
-                    }
-                    if let Some(ref old_id) = tracked_default_device_id
-                        && let Ok(enumerator) = DeviceEnumerator::new()
-                        && let Ok(dev) = enumerator.get_default_device(Direction::Render)
-                        && let Ok(cur_id) = dev.get_id()
-                        && &cur_id != old_id
-                    {
-                        let _ = audio_client.stop_stream();
-                        return Ok(());
-                    }
-                }
+            // Periodically check on wall-clock time (regardless of whether packets are arriving)
+            // if a watched PoE2 PID exited or the Windows default render device changed.
+            if !stop_flag.load(Ordering::Relaxed)
+                && liveness.poll(
+                    std::time::Instant::now(),
+                    is_pid_alive,
+                    current_default_render_device_id,
+                ) == LivenessAction::Reattach
+            {
+                let _ = audio_client.stop_stream();
+                return Ok(());
             }
         }
 
@@ -997,8 +1075,7 @@ mod tests {
         // 24-bit stereo: L = +4194304 (+0.5), R = +4194304 (+0.5) => +0.5
         //                L = -8388608 (-1.0), R = 0 => -0.5
         let bytes24 = [
-            0x00, 0x00, 0x40, 0x00, 0x00, 0x40,
-            0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x40, 0x00, 0x00, 0x40, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
         ];
         let mono24 = decode_pcm24le_to_mono(&bytes24, 2);
         assert_eq!(mono24.len(), 2);
@@ -1028,5 +1105,152 @@ mod tests {
         assert!(sink_args.contains(&"stream.capture.sink=true".to_string()));
         assert!(sink_args.contains(&"alsa_output.pci".to_string()));
         assert!(!sink_args.iter().any(|a| a.ends_with(".monitor")));
+    }
+
+    #[test]
+    fn liveness_monitor_detects_default_device_change_on_wall_clock_interval() {
+        let start = std::time::Instant::now();
+        let interval = std::time::Duration::from_secs(2);
+        let mut monitor =
+            CaptureLivenessMonitor::new(interval, start, None, Some("endpoint-old".to_string()));
+
+        let mut probes = 0usize;
+        // Simulate active 12ms audio packets arriving continuously for 1.98s: never probes early.
+        for step in 1..=165 {
+            let now = start + std::time::Duration::from_millis(step * 12);
+            let action = monitor.poll(
+                now,
+                |_| unreachable!("PID probe should not run when watched_pid is None"),
+                || {
+                    probes += 1;
+                    Some("endpoint-new".to_string())
+                },
+            );
+            assert_eq!(action, LivenessAction::Continue);
+        }
+        assert_eq!(probes, 0);
+
+        // At 2.004s, probe fires even though packets kept arriving, and detects the new default device.
+        let action = monitor.poll(
+            start + std::time::Duration::from_millis(167 * 12),
+            |_| unreachable!(),
+            || {
+                probes += 1;
+                Some("endpoint-new".to_string())
+            },
+        );
+        assert_eq!(probes, 1);
+        assert_eq!(action, LivenessAction::Reattach);
+    }
+
+    #[test]
+    fn liveness_monitor_detects_pid_exit_and_handles_edge_cases() {
+        let start = std::time::Instant::now();
+        let interval = std::time::Duration::from_secs(2);
+        let mut monitor = CaptureLivenessMonitor::new(interval, start, Some(4242), None);
+
+        // First wall-clock interval: process is still alive.
+        let mut pid_checks = 0usize;
+        assert_eq!(
+            monitor.poll(
+                start + std::time::Duration::from_secs(2),
+                |pid| {
+                    assert_eq!(pid, 4242);
+                    pid_checks += 1;
+                    true
+                },
+                || unreachable!(
+                    "device probe should not run when tracked_default_device_id is None"
+                ),
+            ),
+            LivenessAction::Continue
+        );
+        assert_eq!(pid_checks, 1);
+
+        // Before the next full interval elapses (and even with an older Instant), no re-probe happens.
+        assert_eq!(
+            monitor.poll(
+                start + std::time::Duration::from_secs(3),
+                |_| {
+                    pid_checks += 1;
+                    false
+                },
+                || unreachable!(),
+            ),
+            LivenessAction::Continue
+        );
+        assert_eq!(
+            monitor.poll(
+                start,
+                |_| {
+                    pid_checks += 1;
+                    false
+                },
+                || unreachable!(),
+            ),
+            LivenessAction::Continue
+        );
+        assert_eq!(pid_checks, 1);
+
+        // Next interval: watched PID exited -> Reattach.
+        assert_eq!(
+            monitor.poll(
+                start + std::time::Duration::from_secs(4),
+                |pid| {
+                    assert_eq!(pid, 4242);
+                    pid_checks += 1;
+                    false
+                },
+                || unreachable!(),
+            ),
+            LivenessAction::Reattach
+        );
+        assert_eq!(pid_checks, 2);
+
+        // Explicit device (neither PID nor default device tracked): never probes.
+        let mut untracked = CaptureLivenessMonitor::new(interval, start, None, None);
+        assert_eq!(
+            untracked.poll(
+                start + std::time::Duration::from_secs(10),
+                |_| unreachable!(),
+                || unreachable!(),
+            ),
+            LivenessAction::Continue
+        );
+
+        // Transient failure reading default device returns Continue rather than thrashing.
+        let mut dev_monitor =
+            CaptureLivenessMonitor::new(interval, start, None, Some("endpoint-a".to_string()));
+        assert_eq!(
+            dev_monitor.poll(
+                start + std::time::Duration::from_secs(2),
+                |_| unreachable!(),
+                || None,
+            ),
+            LivenessAction::Continue
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pid_liveness_detects_running_and_exited_process() {
+        assert!(windows_wasapi::is_pid_alive(std::process::id()));
+
+        let child_pid = {
+            let mut child = std::process::Command::new("cmd")
+                .args(["/C", "exit", "0"])
+                .spawn()
+                .expect("spawn short-lived cmd child");
+            let pid = child.id();
+            let status = child.wait().expect("wait for child exit");
+            assert!(status.success());
+            pid
+        };
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while windows_wasapi::is_pid_alive(child_pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(!windows_wasapi::is_pid_alive(child_pid));
     }
 }
