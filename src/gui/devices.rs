@@ -1,236 +1,304 @@
 use crate::config::ServerMode;
 use crate::gui::state::{DesktopAppState, FilePickTarget, ToastKind};
 use crate::gui::theme_egui::{
-    DesktopPalette, ghost_button, hairline, panel_frame, primary_button, recessed_well,
-    secondary_button, section_heading, segment_button, segmented_bar, status_indicator,
-    text_semibold, toggle_switch,
+    DesktopPalette, HeaderPass, band_status_chip, bill_panel, ghost_button, hairline,
+    primary_button, recessed_well, secondary_button, segment_button, segmented_bar,
+    status_indicator, text_display, text_semibold, toggle_switch,
 };
 use crate::wizard::expand_tilde_path;
-use egui::{RichText, Ui};
+use egui::{RichText, Ui, Vec2};
 
 pub fn render_devices(ui: &mut Ui, state: &mut DesktopAppState, pal: &DesktopPalette) {
-    // Panel 1: Haptic Server Mode & Active Transport Configuration (unified, zero card-in-card!)
-    panel_frame(pal).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(text_semibold("Haptic server", 16.5, pal.fg));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let active_lbl = match state.config.server_mode {
-                    ServerMode::Embedded => "Active: Built-in",
-                    ServerMode::External => "Active: Intiface",
-                };
-                status_indicator(ui, active_lbl, pal.accent, pal);
-            });
-        });
-        ui.add_space(2.0);
-        ui.label(
-            RichText::new(
-                "Talk directly to Bluetooth LE or WiFi toys with the built-in server, or connect to Intiface Central.",
-            )
-            .size(12.5)
-            .color(pal.muted),
-        );
-
-        ui.add_space(12.0);
-        segmented_bar(ui, pal, |ui| {
-            for (mode, label) in [
-                (ServerMode::Embedded, "Built-in Buttplug v4 Server"),
-                (ServerMode::External, "External Intiface Central"),
-            ] {
-                let selected = state.config.server_mode == mode;
-                if ui.add(segment_button(label, selected, pal)).clicked() && !selected {
-                    let mut next = state.config.clone();
-                    next.server_mode = mode;
-                    if mode == ServerMode::Embedded && !next.embedded.has_any_transport() {
-                        next.embedded.bluetooth_le = true;
+    // Panel 1 (Hero): Connect Your Toy FIRST — plain 3-step instructions, big Find button, toy list!
+    bill_panel(
+        ui,
+        pal,
+        HeaderPass::Pass1,
+        true,
+        state,
+        |ui, band_fg, state| {
+            ui.horizontal(|ui| {
+                ui.label(text_display("CONNECT YOUR TOY", 13.5, band_fg));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if state.bridge_status.scanning {
+                        band_status_chip(ui, "Searching...", pal.accent, pal);
+                    } else if state.bridge_status.connected
+                        && !state.bridge_status.device_details.is_empty()
+                    {
+                        band_status_chip(ui, "Toy ready", pal.ok, pal);
+                    } else if state.bridge_status.connected {
+                        band_status_chip(ui, "Ready to scan", pal.ok, pal);
+                    } else {
+                        band_status_chip(ui, "Not connected", pal.err, pal);
                     }
-                    state.save_and_apply_config(next, &format!("Switched to {}", mode.label()));
-                }
-            }
-        });
-
-        ui.add_space(10.0);
-        hairline(ui, pal);
-        ui.add_space(10.0);
-
-        match state.config.server_mode {
-            ServerMode::Embedded => render_embedded_config(ui, state, pal),
-            ServerMode::External => render_external_config(ui, state, pal),
-        }
-    });
-
-    ui.add_space(12.0);
-
-    // Panel 2: Discovered Haptic Devices
-    panel_frame(pal).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(text_semibold("Discovered devices", 16.5, pal.fg));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if state.bridge_status.scanning {
-                    status_indicator(ui, "Scanning...", pal.accent, pal);
-                } else if state.bridge_status.connected {
-                    status_indicator(ui, "Server ready", pal.ok, pal);
-                } else {
-                    status_indicator(ui, "Disconnected", pal.err, pal);
-                }
+                });
             });
-        });
-        ui.add_space(2.0);
-        ui.label(
-            RichText::new(if state.config.server_mode == ServerMode::Embedded {
-                "Turn your toy on so its LED blinks (do not pair it in OS Bluetooth settings), then start scanning."
+        },
+        |ui, state| {
+            let guide = if state.config.server_mode == ServerMode::Embedded {
+                "1. Turn your toy on until its light blinks (do not pair it in Windows or Linux Bluetooth settings).  2. Click Find my toy.  3. Click Test vibration."
             } else {
-                "Start Intiface Central and its engine, then scan or connect below."
-            })
-            .size(12.5)
-            .color(pal.muted),
-        );
-
-        ui.add_space(12.0);
-        ui.horizontal_wrapped(|ui| {
-            let scan_clicked = if state.bridge_status.scanning {
-                ui.add(secondary_button("Stop scanning", pal)).clicked()
-            } else {
-                ui.add(primary_button("Start scanning for toys", pal))
-                    .clicked()
+                "Open Intiface Central and click Start Server, then click Find my toy below."
             };
-            if scan_clicked {
-                state.toggle_scan_async();
-            }
-            if ui
-                .add(secondary_button("Connect / restart", pal))
-                .clicked()
-            {
-                state.connect_bridge_async();
-            }
-            if ui.add(ghost_button("Disconnect", pal)).clicked() {
-                state.disconnect_bridge_async();
-            }
-            if ui.add(ghost_button("Test pulse", pal)).clicked() {
-                state.send_test_pulse_async();
-            }
-        });
+            ui.label(RichText::new(guide).size(12.5).color(pal.muted));
 
-        if let Some(ref err) = state.bridge_status.last_error {
-            ui.add_space(8.0);
-            ui.label(RichText::new(format!("Server error: {err}")).color(pal.err));
-        }
-
-        ui.add_space(12.0);
-        ui.horizontal_wrapped(|ui| {
-            let pref = state
-                .config
-                .device_name
-                .as_deref()
-                .unwrap_or("Auto (first available device)");
-            ui.label(RichText::new("Preferred device").size(12.5).color(pal.muted));
-            ui.label(text_semibold(pref, 13.0, pal.fg));
-            if state.config.device_name.is_some()
-                && ui.add(ghost_button("Clear", pal)).clicked()
-            {
-                let mut next = state.config.clone();
-                next.device_name = None;
-                state.save_and_apply_config(next, "Cleared preferred device (auto-pick enabled)");
-            }
-        });
-
-        ui.add_space(12.0);
-        hairline(ui, pal);
-        ui.add_space(12.0);
-
-        let devices = state.bridge_status.device_details.clone();
-        if devices.is_empty() {
-            recessed_well(pal).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(text_semibold("No toys detected yet", 13.5, pal.fg));
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(
-                        "Want to try Path of Exile 2 drop vibrations right now without hardware? Toggle Simulated Vibrator on above.",
-                    )
-                    .size(12.0)
-                    .color(pal.muted),
-                );
-            });
-        } else {
-            for (idx, dev) in devices.iter().enumerate() {
-                if idx > 0 {
-                    hairline(ui, pal);
-                }
-                let effective = dev.effective_name().to_string();
-                let outputs = if dev.outputs.is_empty() {
-                    "unknown outputs".to_string()
-                } else {
-                    dev.outputs.join(", ")
-                };
+            // Surface Bluetooth warning ONLY if unavailable, so beginners immediately see why scanning might fail
+            let bt_unavailable_note = if state.config.server_mode == ServerMode::Embedded {
+                state
+                    .bt_probe
+                    .as_ref()
+                    .filter(|bt| !bt.available)
+                    .map(|bt| bt.note.clone())
+            } else {
+                None
+            };
+            if let Some(bt_note) = bt_unavailable_note {
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(text_semibold(&effective, 14.5, pal.fg));
-                            if dev.selected {
-                                status_indicator(ui, "Active", pal.ok, pal);
-                            }
-                        });
-                        ui.label(
-                            RichText::new(format!("Index #{}  Outputs: {outputs}", dev.index))
-                                .size(12.0)
-                                .color(pal.muted),
-                        );
+                recessed_well(pal).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        status_indicator(ui, "Bluetooth unavailable", pal.warn, pal);
+                        ui.label(RichText::new(&bt_note).size(12.0).color(pal.fg));
+                        if ui.add(ghost_button("Check again", pal)).clicked() {
+                            state.probe_bluetooth_async();
+                        }
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(secondary_button("Test pulse", pal)).clicked() {
-                            if !dev.selected {
+                });
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                let scan_clicked = if state.bridge_status.scanning {
+                    ui.add(secondary_button("Stop searching", pal)).clicked()
+                } else {
+                    ui.add(primary_button("Find my toy", pal)).clicked()
+                };
+                if scan_clicked {
+                    state.toggle_scan_async();
+                }
+                if ui.add(secondary_button("Test vibration", pal)).clicked() {
+                    state.send_test_pulse_async();
+                }
+                if ui.add(ghost_button("Reconnect", pal)).clicked() {
+                    state.connect_bridge_async();
+                }
+            });
+
+            if let Some(ref err) = state.bridge_status.last_error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("Connection issue: {err}")).color(pal.err));
+            }
+
+            ui.add_space(10.0);
+            hairline(ui, pal);
+            ui.add_space(10.0);
+
+            let devices = state.bridge_status.device_details.clone();
+            if devices.is_empty() {
+                recessed_well(pal).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(text_semibold("No toys found yet", 13.5, pal.fg));
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(
+                            "Want to try Path of Exile 2 drop vibrations right now without a real toy? Turn on Practice Toy below.",
+                        )
+                        .size(12.5)
+                        .color(pal.muted),
+                    );
+                    if state.config.server_mode == ServerMode::Embedded {
+                        ui.add_space(6.0);
+                        let mut sim = state.config.embedded.simulated_device;
+                        if toggle_switch(ui, &mut sim, "Use Practice Toy (simulated)", pal)
+                            .changed()
+                        {
+                            let mut next = state.config.clone();
+                            next.embedded.simulated_device = sim;
+                            state.save_and_apply_config(next, "Updated practice toy setting");
+                        }
+                    }
+                });
+            } else {
+                for (idx, dev) in devices.iter().enumerate() {
+                    if idx > 0 {
+                        hairline(ui, pal);
+                    }
+                    let effective = dev.effective_name().to_string();
+                    let is_sim = effective.to_lowercase().contains("simulated");
+                    let subtitle = if is_sim {
+                        "Built-in practice toy (no Bluetooth required)".to_string()
+                    } else if dev.outputs.is_empty() {
+                        "Ready to vibrate".to_string()
+                    } else {
+                        format!("Supports: {}", dev.outputs.join(", "))
+                    };
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(text_display(effective.to_uppercase(), 14.0, pal.fg));
+                                if dev.selected {
+                                    status_indicator(ui, "Active", pal.ok, pal);
+                                }
+                            });
+                            ui.label(RichText::new(subtitle).size(12.0).color(pal.muted));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(secondary_button("Test", pal)).clicked() {
+                                if !dev.selected {
+                                    let mut next = state.config.clone();
+                                    next.device_name = Some(effective.clone());
+                                    state.save_and_apply_config(
+                                        next,
+                                        &format!("Selected toy '{effective}'"),
+                                    );
+                                }
+                                state.send_test_pulse_async();
+                            }
+                            if !dev.selected
+                                && ui.add(primary_button("Use this toy", pal)).clicked()
+                            {
                                 let mut next = state.config.clone();
                                 next.device_name = Some(effective.clone());
                                 state.save_and_apply_config(
                                     next,
-                                    &format!("Selected toy '{effective}'"),
+                                    &format!("Saved '{effective}' as your toy"),
                                 );
                             }
-                            state.send_test_pulse_async();
-                        }
-                        if !dev.selected
-                            && ui.add(primary_button("Select & save", pal)).clicked()
-                        {
-                            let mut next = state.config.clone();
-                            next.device_name = Some(effective.clone());
-                            state.save_and_apply_config(
-                                next,
-                                &format!("Paired and saved '{effective}'"),
-                            );
-                        }
+                        });
                     });
-                });
-                ui.add_space(6.0);
+                    ui.add_space(6.0);
+                }
             }
-        }
 
-        ui.add_space(10.0);
-        ui.collapsing("Manual preferred device name filter", |ui| {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.manual_device_input)
-                        .hint_text("Substring or exact name, e.g. Lovense Lush")
-                        .desired_width(280.0),
-                );
-                if ui.add(secondary_button("Save filter", pal)).clicked() {
-                    let mut next = state.config.clone();
-                    let trimmed = state.manual_device_input.trim();
-                    next.device_name = (!trimmed.is_empty()).then(|| trimmed.to_string());
-                    state.save_and_apply_config(next, "Saved preferred device filter");
+            if let Some(ref pref) = state.config.device_name.clone() {
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Remembered toy:").size(12.0).color(pal.muted));
+                    ui.label(text_semibold(pref, 12.5, pal.fg));
+                    if ui
+                        .add(ghost_button("Auto-pick instead", pal).min_size(Vec2::new(0.0, 24.0)))
+                        .clicked()
+                    {
+                        let mut next = state.config.clone();
+                        next.device_name = None;
+                        state.save_and_apply_config(next, "Auto-pick any connected toy enabled");
+                    }
+                });
+            }
+        },
+    );
+
+    ui.add_space(18.0);
+
+    // Panel 2 (Quiet RuleBarPass2): Simple Connection Method + Collapsed Advanced Drawer
+    bill_panel(
+        ui,
+        pal,
+        HeaderPass::RuleBarPass2,
+        false,
+        state,
+        |ui, band_fg, state| {
+            ui.horizontal(|ui| {
+                ui.label(text_display("HOW TO CONNECT", 13.0, band_fg));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mode_badge = match state.config.server_mode {
+                        ServerMode::Embedded => "Direct Bluetooth",
+                        ServerMode::External => "Intiface Central",
+                    };
+                    status_indicator(ui, mode_badge, pal.accent, pal);
+                });
+            });
+        },
+        |ui, state| {
+            ui.label(
+                RichText::new(
+                    "Most people can leave Direct Bluetooth on — no extra app needed. Switch to Intiface Central only if you already use it.",
+                )
+                .size(12.5)
+                .color(pal.muted),
+            );
+            ui.add_space(8.0);
+            segmented_bar(ui, pal, |ui| {
+                for (mode, label) in [
+                    (ServerMode::Embedded, "Direct Bluetooth (Recommended)"),
+                    (ServerMode::External, "Intiface Central"),
+                ] {
+                    let selected = state.config.server_mode == mode;
+                    if ui.add(segment_button(label, selected, pal)).clicked() && !selected {
+                        let mut next = state.config.clone();
+                        next.server_mode = mode;
+                        if mode == ServerMode::Embedded && !next.embedded.has_any_transport() {
+                            next.embedded.bluetooth_le = true;
+                        }
+                        state.save_and_apply_config(next, &format!("Switched to {}", mode.label()));
+                    }
                 }
             });
-        });
-    });
+
+            if state.config.server_mode == ServerMode::External {
+                ui.add_space(10.0);
+                render_external_config(ui, state, pal);
+            } else {
+                ui.add_space(10.0);
+                let mut sim = state.config.embedded.simulated_device;
+                if toggle_switch(
+                    ui,
+                    &mut sim,
+                    "Practice Toy (test drop vibrations without real hardware)",
+                    pal,
+                )
+                .changed()
+                {
+                    let mut next = state.config.clone();
+                    next.embedded.simulated_device = sim;
+                    state.save_and_apply_config(next, "Updated practice toy setting");
+                }
+            }
+
+            ui.add_space(10.0);
+            hairline(ui, pal);
+            ui.add_space(8.0);
+
+            ui.collapsing("Advanced connection & WiFi / DIY toy options", |ui| {
+                ui.add_space(6.0);
+                if state.config.server_mode == ServerMode::Embedded {
+                    render_embedded_advanced(ui, state, pal);
+                    ui.add_space(10.0);
+                    hairline(ui, pal);
+                    ui.add_space(8.0);
+                }
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Preferred toy name filter:")
+                            .size(12.5)
+                            .color(pal.muted),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.manual_device_input)
+                            .hint_text("e.g. Lovense Lush")
+                            .desired_width(240.0),
+                    );
+                    if ui.add(secondary_button("Save filter", pal)).clicked() {
+                        let mut next = state.config.clone();
+                        let trimmed = state.manual_device_input.trim();
+                        next.device_name = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                        state.save_and_apply_config(next, "Saved preferred toy filter");
+                    }
+                    if ui.add(ghost_button("Disconnect", pal)).clicked() {
+                        state.disconnect_bridge_async();
+                    }
+                });
+            });
+        },
+    );
 }
 
-fn render_embedded_config(ui: &mut Ui, state: &mut DesktopAppState, pal: &DesktopPalette) {
-    // Inline Bluetooth adapter status row (no nested bordered card!)
+fn render_embedded_advanced(ui: &mut Ui, state: &mut DesktopAppState, pal: &DesktopPalette) {
     ui.horizontal(|ui| {
-        ui.label(text_semibold("Bluetooth LE adapter", 13.5, pal.fg));
+        ui.label(text_semibold("Bluetooth LE adapter", 12.5, pal.fg));
         if state.bt_probing {
             status_indicator(ui, "Checking...", pal.accent, pal);
         } else if let Some(ref bt) = state.bt_probe {
@@ -241,7 +309,10 @@ fn render_embedded_config(ui: &mut Ui, state: &mut DesktopAppState, pal: &Deskto
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(ghost_button("Re-check", pal)).clicked() {
+            if ui
+                .add(ghost_button("Re-check", pal).min_size(Vec2::new(0.0, 24.0)))
+                .clicked()
+            {
                 state.probe_bluetooth_async();
             }
         });
@@ -259,12 +330,6 @@ fn render_embedded_config(ui: &mut Ui, state: &mut DesktopAppState, pal: &Deskto
     }
 
     ui.add_space(8.0);
-    hairline(ui, pal);
-    ui.add_space(8.0);
-
-    ui.label(text_semibold("Transports", 13.5, pal.fg));
-    ui.add_space(4.0);
-
     let mut ble = state.config.embedded.bluetooth_le;
     if toggle_switch(
         ui,
@@ -325,27 +390,12 @@ fn render_embedded_config(ui: &mut Ui, state: &mut DesktopAppState, pal: &Deskto
         });
     }
 
-    ui.add_space(4.0);
-    let mut sim = state.config.embedded.simulated_device;
-    if toggle_switch(
-        ui,
-        &mut sim,
-        "Built-in Simulated Vibrator (test drops without hardware)",
-        pal,
-    )
-    .changed()
-    {
-        let mut next = state.config.clone();
-        next.embedded.simulated_device = sim;
-        state.save_and_apply_config(next, "Updated simulated device setting");
-    }
-
-    ui.add_space(10.0);
-    ui.collapsing("Custom Buttplug v5 device config overrides", |ui| {
+    ui.add_space(8.0);
+    ui.collapsing("Custom Buttplug v5 device config files", |ui| {
         ui.add_space(4.0);
         ui.label(
             RichText::new(
-                "Leave blank to use the official Buttplug device database compiled into the app.",
+                "Leave blank to use the official Buttplug device database built into the app.",
             )
             .size(12.0)
             .color(pal.muted),
@@ -353,7 +403,7 @@ fn render_embedded_config(ui: &mut Ui, state: &mut DesktopAppState, pal: &Deskto
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.label("Base config:");
-            ui.add(egui::TextEdit::singleline(&mut state.base_dev_cfg_input).desired_width(270.0));
+            ui.add(egui::TextEdit::singleline(&mut state.base_dev_cfg_input).desired_width(260.0));
             if ui.add(ghost_button("Browse...", pal)).clicked() {
                 state.spawn_file_picker(FilePickTarget::EmbeddedBaseDeviceConfig);
             }
@@ -375,7 +425,7 @@ fn render_embedded_config(ui: &mut Ui, state: &mut DesktopAppState, pal: &Deskto
 
         ui.horizontal_wrapped(|ui| {
             ui.label("User config:");
-            ui.add(egui::TextEdit::singleline(&mut state.user_dev_cfg_input).desired_width(270.0));
+            ui.add(egui::TextEdit::singleline(&mut state.user_dev_cfg_input).desired_width(260.0));
             if ui.add(ghost_button("Browse...", pal)).clicked() {
                 state.spawn_file_picker(FilePickTarget::EmbeddedUserDeviceConfig);
             }
@@ -398,28 +448,30 @@ fn render_embedded_config(ui: &mut Ui, state: &mut DesktopAppState, pal: &Deskto
 }
 
 fn render_external_config(ui: &mut Ui, state: &mut DesktopAppState, pal: &DesktopPalette) {
-    section_heading(
-        ui,
-        "External Intiface Central",
-        "Start Intiface Central and its engine, then connect to its WebSocket URL (default ws://127.0.0.1:12345).",
-        pal,
+    ui.label(
+        RichText::new(
+            "Start Intiface Central and its server engine, then connect to its address below.",
+        )
+        .size(12.0)
+        .color(pal.muted),
     );
+    ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        ui.label("WebSocket URL:");
+        ui.label("Intiface address:");
         ui.add(
             egui::TextEdit::singleline(&mut state.intiface_url_input)
                 .hint_text("ws://127.0.0.1:12345")
-                .desired_width(290.0),
+                .desired_width(270.0),
         );
         if ui.add(primary_button("Save & connect", pal)).clicked() {
             let mut next = state.config.clone();
             next.intiface_url = state.intiface_url_input.trim().to_string();
-            state.save_and_apply_config(next, "Saved Intiface Central URL & connecting...");
+            state.save_and_apply_config(next, "Saved Intiface Central address & connecting...");
         }
         if ui.add(ghost_button("Reset default", pal)).clicked() {
             let mut next = state.config.clone();
             next.intiface_url = "ws://127.0.0.1:12345".to_string();
-            state.save_and_apply_config(next, "Reset Intiface Central URL to default");
+            state.save_and_apply_config(next, "Reset Intiface Central address to default");
         }
     });
 }

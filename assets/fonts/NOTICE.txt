@@ -1,0 +1,8 @@
+Bundled Desktop App Fonts (SIL Open Font License 1.1)
+
+- Anybody-ExpandedBlack.ttf: Anybody (Weight 900, Expanded) by Etcetera Type Company (SIL OFL 1.1)
+- Archivo-Regular.ttf, Archivo-SemiBold.ttf: Archivo (Weights 400 & 600) by Omnibus-Type (SIL OFL 1.1)
+
+Both font families are licensed under the SIL Open Font License, Version 1.1
+(https://openfontlicense.org/). They are compiled only into desktop builds
+(`feature = "desktop"`) and omitted from headless/CLI builds.

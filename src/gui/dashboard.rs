@@ -1,50 +1,64 @@
 use crate::gui::state::{DesktopAppState, EventFilter, NavTab};
 use crate::gui::theme_egui::{
-    DesktopPalette, ghost_button, hairline, human_tier_name, panel_frame, primary_button,
-    recessed_well, secondary_button, segment_button, segmented_bar, soft_tag, stat_figure,
-    status_indicator, text_semibold, tier_color, toggle_switch, vertical_hairline,
+    DesktopPalette, HeaderPass, band_status_chip, bill_panel, ghost_button, hairline,
+    human_tier_name, primary_button, recessed_well, secondary_button, segment_button,
+    segmented_bar, soft_tag, status_indicator, text_display, text_semibold, tier_color,
+    toggle_switch,
 };
 use crate::vibes::{VibrationFeel, ordered_tier_keys};
 use egui::{CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 pub fn render_dashboard(ui: &mut Ui, state: &mut DesktopAppState, pal: &DesktopPalette) {
-    // First-run onboarding callout
+    // First-run onboarding card (Pass-2 bubblegum pink header band)
     if state.show_first_run_banner {
-        egui::Frame::new()
-            .fill(pal.surface)
-            .stroke(Stroke::new(1.0, pal.accent.gamma_multiply(0.55)))
-            .corner_radius(CornerRadius::same(14))
-            .inner_margin(egui::Margin::symmetric(20, 16))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+        bill_panel(
+            ui,
+            pal,
+            HeaderPass::Pass2,
+            false,
+            state,
+            |ui, band_fg, state| {
                 ui.horizontal(|ui| {
-                    ui.label(text_semibold("Welcome to Path of Buttplug 2", 16.0, pal.fg));
+                    ui.label(text_display("WELCOME TO PATH OF BUTTPLUG 2", 13.5, band_fg));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(ghost_button("Dismiss", pal)).clicked() {
+                        if ui
+                            .add(secondary_button("Dismiss", pal).min_size(Vec2::new(0.0, 26.0)))
+                            .clicked()
+                        {
                             state.show_first_run_banner = false;
-                        }
-                        if ui.add(primary_button("Launch Setup Wizard", pal)).clicked() {
-                            state.switch_tab(NavTab::FilterStudio);
-                            state.wizard_step = 0;
                         }
                     });
                 });
-                ui.add_space(4.0);
+            },
+            |ui, state| {
                 ui.label(
                     RichText::new(
-                        "New here? Run the 60-second setup wizard to detect Path of Exile 2, install WAV loot cues, and pair a toy.",
+                        "New here? Run the 60-second setup wizard to find Path of Exile 2, install drop sounds, and connect your toy.",
                     )
-                    .size(12.5)
-                    .color(pal.muted),
+                    .size(13.0)
+                    .color(pal.fg),
                 );
-            });
-        ui.add_space(16.0);
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(primary_button("Launch Setup Wizard", pal)).clicked() {
+                        state.switch_tab(NavTab::FilterStudio);
+                        state.wizard_step = 0;
+                    }
+                    if ui.add(secondary_button("Connect a toy", pal)).clicked() {
+                        state.switch_tab(NavTab::Devices);
+                    }
+                });
+            },
+        );
+        ui.add_space(18.0);
     }
 
-    // Primary 2-pane studio row: Left = Live Haptic Instrument & Audio Signal, Right = Session, Safety & Detectors
+    // Primary 2-column home row:
+    // Left  = Pass-1 Sky Blue YOUR TOY hero bill (with signature crossing Overprint plates)
+    // Right = Quiet RuleBarPass2 VIBRATION STRENGTH card (calm contrast, Jukebox rhythm)
     let avail_w = ui.available_width();
-    let gap = 16.0;
-    if avail_w >= 780.0 {
+    let gap = 20.0;
+    if avail_w >= 720.0 {
         let col_w = (avail_w - gap) * 0.5;
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
@@ -52,7 +66,7 @@ pub fn render_dashboard(ui: &mut Ui, state: &mut DesktopAppState, pal: &DesktopP
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     ui.set_max_width(col_w);
-                    render_instrument_panel(ui, state, pal);
+                    render_toy_hero_panel(ui, state, pal);
                 },
             );
             ui.add_space(gap - ui.spacing().item_spacing.x);
@@ -61,369 +75,396 @@ pub fn render_dashboard(ui: &mut Ui, state: &mut DesktopAppState, pal: &DesktopP
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     ui.set_max_width(col_w);
-                    render_session_and_detectors_panel(ui, state, pal);
+                    render_strength_and_triggers_panel(ui, state, pal);
                 },
             );
         });
     } else {
-        render_instrument_panel(ui, state, pal);
-        ui.add_space(16.0);
-        render_session_and_detectors_panel(ui, state, pal);
+        render_toy_hero_panel(ui, state, pal);
+        ui.add_space(18.0);
+        render_strength_and_triggers_panel(ui, state, pal);
     }
 
-    ui.add_space(12.0);
+    ui.add_space(16.0);
 
-    // Quick Haptic Preview Strip (restrained pills with subtle PoE rarity dot, zero rainbow box borders)
-    panel_frame(pal).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(text_semibold("Quick preview", 15.5, pal.fg));
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("Trigger any tier immediately within your safety cap.")
-                    .size(12.5)
-                    .color(pal.muted),
-            );
-        });
-        ui.add_space(10.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-            let keys = ordered_tier_keys(&state.config);
-            for tier in keys {
-                if let Some(prof) = state.config.tiers.get(&tier) {
-                    let base = human_tier_name(&tier);
-                    let display = if prof.enabled {
-                        base
-                    } else {
-                        format!("{base} (off)")
-                    };
-                    let col = tier_color(&tier, pal);
-                    if tier_preview_pill(ui, &display, col, prof.enabled, pal).clicked() {
-                        state.trigger_tier_async(tier, true);
+    // Try a Drop card (quiet 4px Sky Blue top strip)
+    bill_panel(
+        ui,
+        pal,
+        HeaderPass::RuleBar,
+        false,
+        state,
+        |ui, band_fg, _state| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(text_display("TRY A DROP", 13.0, band_fg));
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Click any item below to feel how it vibrates.")
+                        .size(12.5)
+                        .color(pal.muted),
+                );
+            });
+        },
+        |ui, state| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(7.0, 7.0);
+                let keys = ordered_tier_keys(&state.config);
+                let mut shown = 0usize;
+                for tier in &keys {
+                    if let Some(prof) = state.config.tiers.get(tier) {
+                        if !prof.enabled {
+                            continue;
+                        }
+                        let display = human_tier_name(tier);
+                        let col = tier_color(tier, pal);
+                        if tier_preview_chip(ui, &display, col, true, pal)
+                            .on_hover_text(format!("Test the {display} vibration on your toy"))
+                            .clicked()
+                        {
+                            state.trigger_tier_async(tier.clone(), true);
+                        }
+                        shown += 1;
                     }
                 }
-            }
-        });
-    });
-
-    ui.add_space(12.0);
-
-    // Live Activity Table (hairline-ruled rows, zero nested card boxes)
-    panel_frame(pal).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(text_semibold("Recent activity", 15.5, pal.fg));
-            ui.label(
-                RichText::new(format!("{} events", state.history.len()))
-                    .size(12.0)
-                    .color(pal.muted),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.event_search)
-                        .hint_text("Search tier, label, source...")
-                        .desired_width(220.0),
-                );
-            });
-        });
-        ui.add_space(10.0);
-
-        segmented_bar(ui, pal, |ui| {
-            for f in [
-                EventFilter::All,
-                EventFilter::Accepted,
-                EventFilter::Rejected,
-                EventFilter::Audio,
-                EventFilter::Log,
-                EventFilter::Screen,
-                EventFilter::Manual,
-            ] {
-                let selected = state.event_filter == f;
-                if ui.add(segment_button(f.label(), selected, pal)).clicked() {
-                    state.event_filter = f;
+                if shown == 0 {
+                    ui.label(
+                        RichText::new(
+                            "All drop vibrations are turned off. Enable one in Vibrations.",
+                        )
+                        .size(12.5)
+                        .color(pal.muted),
+                    );
                 }
-            }
-        });
-
-        ui.add_space(12.0);
-        let search_q = state.event_search.trim().to_lowercase();
-        let filtered: Vec<_> = state
-            .history
-            .iter()
-            .rev()
-            .filter(|e| state.event_filter.matches(e))
-            .filter(|e| {
-                search_q.is_empty()
-                    || e.tier.to_lowercase().contains(&search_q)
-                    || e.label.to_lowercase().contains(&search_q)
-                    || e.source.to_lowercase().contains(&search_q)
-                    || e.reason
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_lowercase()
-                        .contains(&search_q)
-            })
-            .collect();
-
-        if filtered.is_empty() {
-            recessed_well(pal).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(
-                    RichText::new(
-                        "No drops recorded yet. Play Path of Exile 2 or click any tier in Quick preview above.",
-                    )
-                    .size(12.5)
-                    .color(pal.muted),
-                );
             });
-        } else {
-            egui::ScrollArea::vertical()
-                .id_salt("dashboard_events_scroll")
-                .max_height(260.0)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for (idx, entry) in filtered.iter().enumerate() {
-                        if idx > 0 {
-                            hairline(ui, pal);
+        },
+    );
+
+    ui.add_space(14.0);
+
+    // Recent Drops card (quiet 4px Pink top strip; filters tucked behind a 1-click toggle)
+    bill_panel(
+        ui,
+        pal,
+        HeaderPass::RuleBarPass2,
+        false,
+        state,
+        |ui, band_fg, state| {
+            ui.horizontal(|ui| {
+                ui.label(text_display("RECENT DROPS", 13.0, band_fg));
+                ui.add_space(6.0);
+                let count = state.history.len();
+                let count_txt = if count == 1 {
+                    "1 drop".to_string()
+                } else {
+                    format!("{count} drops")
+                };
+                ui.label(RichText::new(count_txt).size(12.0).color(pal.muted));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let has_active_filter = state.event_filter != EventFilter::All
+                        || !state.event_search.trim().is_empty();
+                    let btn_lbl = if state.show_event_filters || has_active_filter {
+                        "Hide filter"
+                    } else {
+                        "Filter"
+                    };
+                    if ui
+                        .add(ghost_button(btn_lbl, pal).min_size(Vec2::new(0.0, 24.0)))
+                        .clicked()
+                    {
+                        if state.show_event_filters || has_active_filter {
+                            state.show_event_filters = false;
+                            state.event_filter = EventFilter::All;
+                            state.event_search.clear();
+                        } else {
+                            state.show_event_filters = true;
                         }
-                        let ts = entry.timestamp.format("%H:%M:%S").to_string();
-                        let tcol = tier_color(&entry.tier, pal);
-                        let tier_label = human_tier_name(&entry.tier);
-                        ui.add_space(5.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(ts).monospace().size(12.0).color(pal.muted));
-                            ui.add_space(4.0);
-                            soft_tag(ui, &tier_label, tcol, pal);
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(&entry.label).size(13.0).color(pal.fg));
-                            ui.label(
-                                RichText::new(&entry.source)
-                                    .size(11.5)
-                                    .color(pal.muted),
-                            );
-                            if let Some(conf) = entry.confidence {
-                                ui.label(
-                                    RichText::new(format!("SNR {conf:.1}x"))
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(pal.accent),
-                                );
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if entry.accepted {
-                                        let status = if entry.preempted {
-                                            "Preempted"
-                                        } else {
-                                            "Fired"
-                                        };
-                                        status_indicator(ui, status, pal.ok, pal);
-                                    } else {
-                                        let reason = entry.reason.as_deref().unwrap_or("Skipped");
-                                        ui.label(
-                                            RichText::new(reason).size(12.0).color(pal.warn),
-                                        );
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(5.0);
                     }
                 });
-        }
-    });
-}
-
-fn render_instrument_panel(ui: &mut Ui, state: &mut DesktopAppState, pal: &DesktopPalette) {
-    panel_frame(pal).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-
-        // Top: Active toy & live playback status
-        ui.horizontal(|ui| {
-            ui.label(text_semibold("Haptic device", 15.5, pal.fg));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(ref tier) = state.service_state.active_tier {
-                    status_indicator(
-                        ui,
-                        &format!("Vibrating: {}", human_tier_name(tier)),
-                        pal.accent,
-                        pal,
-                    );
-                } else if state.bridge_status.connected
-                    && !state.bridge_status.device_details.is_empty()
-                {
-                    status_indicator(ui, "Connected", pal.ok, pal);
-                } else if state.bridge_status.scanning {
-                    status_indicator(ui, "Scanning...", pal.accent, pal);
-                } else if state.bridge_status.connected {
-                    status_indicator(ui, "Waiting for toy", pal.warn, pal);
-                } else {
-                    status_indicator(ui, "Offline", pal.err, pal);
-                }
             });
-        });
-
-        ui.add_space(6.0);
-        let active_name = state
-            .bridge_status
-            .device_name
-            .as_deref()
-            .unwrap_or("No toy paired yet");
-        ui.label(text_semibold(active_name, 20.0, pal.fg));
-        ui.add_space(2.0);
-        let mode_detail = if state.bridge_status.device_details.is_empty() {
-            state.config.server_mode.label().to_string()
-        } else {
-            format!(
-                "{}, {} discovered",
-                state.config.server_mode.label(),
-                state.bridge_status.device_details.len()
-            )
-        };
-        ui.label(RichText::new(mode_detail).size(12.5).color(pal.muted));
-        if let Some(ref err) = state.bridge_status.last_error {
-            ui.add_space(4.0);
-            ui.label(RichText::new(err).size(12.0).color(pal.err));
-        }
-
-        ui.add_space(12.0);
-        ui.horizontal_wrapped(|ui| {
-            let has_toy = state.bridge_status.device_name.is_some();
-            if has_toy {
-                if ui.add(primary_button("Test pulse", pal)).clicked() {
-                    state.send_test_pulse_async();
-                }
-                let scan_txt = if state.bridge_status.scanning {
-                    "Stop scan"
-                } else {
-                    "Scan for toys"
-                };
-                if ui.add(secondary_button(scan_txt, pal)).clicked() {
-                    state.toggle_scan_async();
-                }
-            } else {
-                let scan_txt = if state.bridge_status.scanning {
-                    "Stop scan"
-                } else {
-                    "Scan for toys"
-                };
-                if ui.add(primary_button(scan_txt, pal)).clicked() {
-                    state.toggle_scan_async();
-                }
-                if ui.add(secondary_button("Test pulse", pal)).clicked() {
-                    state.send_test_pulse_async();
-                }
+        },
+        |ui, state| {
+            let show_filters = state.show_event_filters
+                || state.event_filter != EventFilter::All
+                || !state.event_search.trim().is_empty();
+            if show_filters {
+                ui.horizontal_wrapped(|ui| {
+                    segmented_bar(ui, pal, |ui| {
+                        for f in [
+                            EventFilter::All,
+                            EventFilter::Accepted,
+                            EventFilter::Rejected,
+                            EventFilter::Audio,
+                            EventFilter::Log,
+                            EventFilter::Screen,
+                            EventFilter::Manual,
+                        ] {
+                            let selected = state.event_filter == f;
+                            if ui.add(segment_button(f.label(), selected, pal)).clicked() {
+                                state.event_filter = f;
+                            }
+                        }
+                    });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.event_search)
+                            .hint_text("Search drops...")
+                            .desired_width(180.0),
+                    );
+                });
+                ui.add_space(6.0);
             }
-            if ui.add(ghost_button("Reconnect", pal)).clicked() {
-                state.connect_bridge_async();
-            }
-            if ui.add(ghost_button("Devices", pal)).clicked() {
-                state.switch_tab(NavTab::Devices);
-            }
-        });
 
-        ui.add_space(10.0);
-        hairline(ui, pal);
-        ui.add_space(10.0);
+            let search_q = state.event_search.trim().to_lowercase();
+            let filtered: Vec<_> = state
+                .history
+                .iter()
+                .rev()
+                .filter(|e| state.event_filter.matches(e))
+                .filter(|e| {
+                    search_q.is_empty()
+                        || e.tier.to_lowercase().contains(&search_q)
+                        || e.label.to_lowercase().contains(&search_q)
+                        || e.source.to_lowercase().contains(&search_q)
+                        || e.reason
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_lowercase()
+                            .contains(&search_q)
+                })
+                .collect();
 
-        // Bottom: Live Audio Signal Instrument
-        ui.horizontal(|ui| {
-            ui.label(text_semibold("Audio signal", 14.5, pal.fg));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let band_txt = state
-                    .telemetry
-                    .active_band
-                    .map(|b| b.as_str().to_string())
-                    .unwrap_or_else(|| "idle".to_string());
-                ui.label(RichText::new(band_txt).size(11.5).color(pal.muted));
-                if let Some(hz) = state.telemetry.peak_freq_hz {
+            if filtered.is_empty() {
+                recessed_well(pal).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.label(
-                        RichText::new(format!("{hz:.0} Hz"))
-                            .monospace()
-                            .size(11.5)
-                            .color(pal.muted),
+                        RichText::new(
+                            "No drops yet. Play Path of Exile 2 or click any item in Try a drop above.",
+                        )
+                        .size(12.5)
+                        .color(pal.muted),
                     );
-                }
-                ui.label(
-                    RichText::new(format!("SNR {:.1}x", state.telemetry.peak_snr))
-                        .monospace()
-                        .size(11.5)
-                        .color(
-                            if state.telemetry.peak_snr >= state.config.audio.min_snr_ratio {
-                                pal.accent
+                });
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("dashboard_events_scroll")
+                    .max_height(240.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (idx, entry) in filtered.iter().enumerate() {
+                            if idx > 0 {
+                                hairline(ui, pal);
+                            }
+                            let ts = entry.timestamp.format("%H:%M:%S").to_string();
+                            let tcol = tier_color(&entry.tier, pal);
+                            let tier_label = human_tier_name(&entry.tier);
+                            ui.add_space(5.0);
+                            let row_resp = ui.horizontal(|ui| {
+                                ui.label(RichText::new(ts).monospace().size(11.5).color(pal.muted));
+                                ui.add_space(4.0);
+                                soft_tag(ui, &tier_label, tcol, pal);
+                                ui.add_space(4.0);
+                                ui.label(text_semibold(&entry.label, 12.5, pal.fg));
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if entry.accepted {
+                                            let (status, dot_col) = if entry.preempted {
+                                                ("Upgraded", pal.pass2)
+                                            } else {
+                                                ("Vibrated", pal.ok)
+                                            };
+                                            status_indicator(ui, status, dot_col, pal);
+                                        } else {
+                                            let reason =
+                                                entry.reason.as_deref().unwrap_or("Skipped");
+                                            ui.label(
+                                                RichText::new(reason).size(12.0).color(pal.warn),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+                            let detail = if let Some(conf) = entry.confidence {
+                                format!("Detected via {} (signal {:.1}x)", entry.source, conf)
                             } else {
-                                pal.muted
-                            },
-                        ),
-                );
-            });
-        });
-        ui.add_space(8.0);
-        paint_audio_meter(ui, state, pal);
-    });
+                                format!("Source: {}", entry.source)
+                            };
+                            row_resp.response.on_hover_text(detail);
+                            ui.add_space(5.0);
+                        }
+                    });
+            }
+        },
+    );
 }
 
-fn render_session_and_detectors_panel(
+fn render_toy_hero_panel(ui: &mut Ui, state: &mut DesktopAppState, pal: &DesktopPalette) {
+    bill_panel(
+        ui,
+        pal,
+        HeaderPass::Pass1,
+        true,
+        state,
+        |ui, band_fg, state| {
+            ui.horizontal(|ui| {
+                ui.label(text_display("YOUR TOY", 13.5, band_fg));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(ref tier) = state.service_state.active_tier {
+                        band_status_chip(
+                            ui,
+                            &format!("Vibrating: {}", human_tier_name(tier)),
+                            pal.pass2,
+                            pal,
+                        );
+                    } else if state.bridge_status.connected
+                        && !state.bridge_status.device_details.is_empty()
+                    {
+                        band_status_chip(ui, "Connected", pal.ok, pal);
+                    } else if state.bridge_status.scanning {
+                        band_status_chip(ui, "Searching...", pal.accent, pal);
+                    } else if state.bridge_status.connected {
+                        band_status_chip(ui, "Waiting for toy", pal.warn, pal);
+                    } else {
+                        band_status_chip(ui, "Not connected", pal.err, pal);
+                    }
+                });
+            });
+        },
+        |ui, state| {
+            let has_toy = state.bridge_status.device_name.is_some();
+            let active_name = state
+                .bridge_status
+                .device_name
+                .as_deref()
+                .unwrap_or("No toy connected yet");
+            ui.label(text_display(active_name.to_uppercase(), 18.0, pal.fg));
+            ui.add_space(2.0);
+
+            let is_simulated = active_name.to_lowercase().contains("simulated");
+            let friendly_status = if is_simulated {
+                "Practice toy active — test drop vibrations without Bluetooth."
+            } else if has_toy {
+                "Connected and ready to react to Path of Exile 2."
+            } else if state.bridge_status.scanning {
+                "Searching for nearby Bluetooth toys..."
+            } else {
+                "Turn on your toy until its light blinks, then click Find my toy."
+            };
+            ui.label(RichText::new(friendly_status).size(12.5).color(pal.muted));
+
+            if let Some(ref err) = state.bridge_status.last_error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(err).size(12.0).color(pal.err));
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                if has_toy {
+                    if ui.add(primary_button("Test vibration", pal)).clicked() {
+                        state.send_test_pulse_async();
+                    }
+                    if ui.add(secondary_button("Manage toys", pal)).clicked() {
+                        state.switch_tab(NavTab::Devices);
+                    }
+                } else {
+                    let scan_txt = if state.bridge_status.scanning {
+                        "Stop searching"
+                    } else {
+                        "Find my toy"
+                    };
+                    if ui.add(primary_button(scan_txt, pal)).clicked() {
+                        state.toggle_scan_async();
+                    }
+                    if ui.add(secondary_button("Toy setup", pal)).clicked() {
+                        state.switch_tab(NavTab::Devices);
+                    }
+                }
+                if (!state.bridge_status.connected || state.bridge_status.last_error.is_some())
+                    && ui.add(ghost_button("Reconnect", pal)).clicked()
+                {
+                    state.connect_bridge_async();
+                }
+            });
+
+            ui.add_space(10.0);
+            hairline(ui, pal);
+            ui.add_space(10.0);
+
+            // Clean live game audio activity bar (technical SNR/Hz tucked into hover tooltip)
+            let hearing_drop = state.telemetry.peak_snr >= state.config.audio.min_snr_ratio;
+            let meter_status = if state.capture_status.last_error.is_some() {
+                ("Audio issue", pal.err)
+            } else if hearing_drop {
+                (
+                    "Drop sound heard",
+                    if pal.dark { pal.pass2 } else { pal.fg },
+                )
+            } else if state.capture_status.active {
+                ("Listening to PoE2", pal.muted)
+            } else {
+                ("Starting audio...", pal.warn)
+            };
+            let tech_tip = format!(
+                "Audio source: {} ({} Hz)\nSignal SNR: {:.1}x{}",
+                state.capture_status.source,
+                state.capture_status.sample_rate,
+                state.telemetry.peak_snr,
+                state
+                    .telemetry
+                    .peak_freq_hz
+                    .map(|hz| format!(" at {hz:.0} Hz"))
+                    .unwrap_or_default()
+            );
+            ui.horizontal(|ui| {
+                ui.label(text_semibold("Game audio", 12.5, pal.fg))
+                    .on_hover_text(&tech_tip);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(meter_status.0)
+                            .size(12.0)
+                            .color(meter_status.1),
+                    )
+                    .on_hover_text(&tech_tip);
+                });
+            });
+            ui.add_space(5.0);
+            paint_audio_meter(ui, state, pal, &tech_tip);
+        },
+    );
+}
+
+fn render_strength_and_triggers_panel(
     ui: &mut Ui,
     state: &mut DesktopAppState,
     pal: &DesktopPalette,
 ) {
-    panel_frame(pal).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-
-        // Top: Session stats on hairlines (zero nested boxes!)
-        ui.horizontal(|ui| {
-            ui.label(text_semibold("Session & safety", 15.5, pal.fg));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(ghost_button("Edit patterns", pal)).clicked() {
-                    state.switch_tab(NavTab::Vibrations);
-                }
+    bill_panel(
+        ui,
+        pal,
+        HeaderPass::RuleBarPass2,
+        false,
+        state,
+        |ui, band_fg, state| {
+            ui.horizontal(|ui| {
+                ui.label(text_display("VIBRATION STRENGTH", 13.5, band_fg));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(ghost_button("Customize", pal).min_size(Vec2::new(0.0, 24.0)))
+                        .clicked()
+                    {
+                        state.switch_tab(NavTab::Vibrations);
+                    }
+                });
             });
-        });
-        ui.add_space(10.0);
-
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 18.0;
-            stat_figure(
-                ui,
-                "Triggered",
-                &state.service_state.accepted_events.to_string(),
-                pal.fg,
-                pal,
+        },
+        |ui, state| {
+            ui.label(
+                RichText::new("How strong should drops feel?")
+                    .size(12.5)
+                    .color(pal.muted),
             );
-            vertical_hairline(ui, 38.0, pal);
-            stat_figure(
-                ui,
-                "Preempted",
-                &state.service_state.preempted_events.to_string(),
-                pal.fg,
-                pal,
-            );
-            vertical_hairline(ui, 38.0, pal);
-            stat_figure(
-                ui,
-                "Skipped",
-                &state.service_state.rejected_events.to_string(),
-                pal.muted,
-                pal,
-            );
-            vertical_hairline(ui, 38.0, pal);
-            stat_figure(
-                ui,
-                "Max cap",
-                &format!(
-                    "{}%",
-                    (state.config.safety.max_intensity * 100.0).round() as u32
-                ),
-                pal.accent,
-                pal,
-            );
-        });
-
-        ui.add_space(12.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Feel").size(12.5).color(pal.muted));
+            ui.add_space(4.0);
             let cur_feel = VibrationFeel::detect(&state.config.safety);
             segmented_bar(ui, pal, |ui| {
                 for feel in [
@@ -437,161 +478,186 @@ fn render_session_and_detectors_panel(
                     {
                         let mut next = state.config.clone();
                         feel.apply(&mut next.safety);
-                        state
-                            .save_and_apply_config(next, &format!("Applied {} feel", feel.label()));
+                        state.save_and_apply_config(
+                            next,
+                            &format!("Vibration strength set to {}", feel.label()),
+                        );
                     }
                 }
             });
-        });
 
-        ui.add_space(14.0);
-        hairline(ui, pal);
-        ui.add_space(12.0);
-
-        // Bottom: Passive PoE2 Detectors
-        ui.horizontal(|ui| {
-            ui.label(text_semibold("Passive detectors", 14.5, pal.fg));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(ghost_button("Settings", pal)).clicked() {
-                    state.switch_tab(NavTab::Settings);
-                }
-                if state.capture_status.last_error.is_some() {
-                    status_indicator(ui, "Audio error", pal.err, pal);
-                } else if state.capture_status.active {
-                    status_indicator(ui, "Listening", pal.ok, pal);
-                } else {
-                    status_indicator(ui, "Starting...", pal.warn, pal);
-                }
-            });
-        });
-
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(format!(
-                "Audio: {} ({} Hz, {}{})",
-                state.capture_status.source,
-                state.capture_status.sample_rate,
-                state.config.audio.mode.as_str(),
-                if state.config.audio.dual_band {
-                    " + ultrasonic"
-                } else {
-                    ""
-                }
-            ))
-            .size(12.5)
-            .color(pal.fg),
-        );
-        if let Some(ref err) = state.capture_status.last_error {
-            ui.label(RichText::new(err).size(11.5).color(pal.err));
-        }
-        let log_txt = if !state.config.log_watcher.enabled {
-            "Client.txt watcher paused".to_string()
-        } else if let Some(ref p) = state.resolved_log_display {
-            format!("Client.txt: {p}")
-        } else {
-            "Client.txt auto-watching (waiting for PoE2 log)".to_string()
-        };
-        ui.label(RichText::new(log_txt).size(12.0).color(pal.muted));
-        if let Some(ref serr) = state.screen_error {
+            ui.add_space(6.0);
+            let cap_pct = (state.config.safety.max_intensity * 100.0).round() as u32;
+            let drops = state.service_state.accepted_events;
+            let drops_word = if drops == 1 { "drop" } else { "drops" };
             ui.label(
-                RichText::new(format!("Screen RGB: {serr}"))
-                    .size(11.5)
-                    .color(pal.err),
+                RichText::new(format!(
+                    "Never goes above {cap_pct}%  |  {drops} {drops_word} felt this session"
+                ))
+                .size(12.0)
+                .color(pal.muted),
             );
-        }
 
-        ui.add_space(10.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 18.0;
+            ui.add_space(6.0);
+            hairline(ui, pal);
+            ui.add_space(6.0);
+
+            // Plain-English game triggers
+            ui.horizontal(|ui| {
+                ui.label(text_semibold("What triggers your toy", 13.0, pal.fg));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(ghost_button("Settings", pal).min_size(Vec2::new(0.0, 24.0)))
+                        .clicked()
+                    {
+                        state.switch_tab(NavTab::Settings);
+                    }
+                    if state.capture_status.last_error.is_some() {
+                        status_indicator(ui, "Audio issue", pal.err, pal);
+                    } else if state.capture_status.active {
+                        status_indicator(ui, "Audio ready", pal.ok, pal);
+                    } else {
+                        status_indicator(ui, "Starting...", pal.warn, pal);
+                    }
+                });
+            });
+
+            if let Some(ref err) = state.capture_status.last_error {
+                ui.label(RichText::new(err).size(11.5).color(pal.err));
+            }
+
+            ui.add_space(4.0);
             let mut log_on = state.config.log_watcher.enabled;
-            if toggle_switch(ui, &mut log_on, "Client.txt events", pal).changed() {
+            if toggle_switch(
+                ui,
+                &mut log_on,
+                "Character events (death, level up & whispers)",
+                pal,
+            )
+            .changed()
+            {
                 let mut next = state.config.clone();
                 next.log_watcher.enabled = log_on;
-                state.save_and_apply_config(next, "Updated Client.txt log watcher");
+                state.save_and_apply_config(next, "Updated character event triggers");
             }
+
+            ui.add_space(2.0);
             let mut screen_on = state.config.screen.enabled;
-            if toggle_switch(ui, &mut screen_on, "Screen RGB", pal).changed() {
+            if toggle_switch(
+                ui,
+                &mut screen_on,
+                "Screen color detection (for muted audio)",
+                pal,
+            )
+            .changed()
+            {
                 let mut next = state.config.clone();
                 next.screen.enabled = screen_on;
-                state.save_and_apply_config(next, "Updated Screen RGB scanner");
+                state.save_and_apply_config(next, "Updated screen color detection");
             }
-        });
-    });
+
+            if let Some(ref serr) = state.screen_error {
+                ui.label(
+                    RichText::new(format!("Screen detection: {serr}"))
+                        .size(11.5)
+                        .color(pal.err),
+                );
+            }
+        },
+    );
 }
 
-fn tier_preview_pill(
+fn tier_preview_chip(
     ui: &mut Ui,
     label: &str,
-    dot_color: egui::Color32,
+    swatch_color: egui::Color32,
     enabled: bool,
     pal: &DesktopPalette,
 ) -> egui::Response {
     let text_col = if enabled { pal.fg } else { pal.muted };
-    let galley = egui::WidgetText::from(text_semibold(label, 12.5, text_col)).into_galley(
+    let measure = egui::WidgetText::from(text_semibold(label, 12.5, text_col)).into_galley(
         ui,
         Some(egui::TextWrapMode::Extend),
         f32::INFINITY,
         egui::TextStyle::Body,
     );
-    let desired = Vec2::new(galley.size().x + 34.0, 32.0);
+    let desired = Vec2::new(measure.size().x + 32.0, 30.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let fill = if resp.is_pointer_button_down_on() {
-            pal.surface_raised.blend(dot_color.gamma_multiply(0.24))
-        } else if resp.hovered() {
-            pal.surface_raised.blend(dot_color.gamma_multiply(0.14))
+        let hovered = resp.hovered();
+        let pressed = resp.is_pointer_button_down_on();
+        let (fill, fg, stroke) = if pressed {
+            (pal.ink, pal.bg, Stroke::new(2.0, pal.ink))
+        } else if hovered {
+            (pal.pass2, pal.pass2_fg, Stroke::new(2.0, pal.ink))
         } else {
-            pal.recessed
+            (
+                pal.surface,
+                text_col,
+                Stroke::new(1.5, pal.ink.gamma_multiply(0.75)),
+            )
         };
-        let stroke = if resp.hovered() {
-            Stroke::new(1.0, dot_color.gamma_multiply(0.75))
-        } else {
-            Stroke::new(1.0, pal.rule.gamma_multiply(0.8))
-        };
-        p.rect_filled(rect, CornerRadius::same(99), fill);
-        p.rect_stroke(rect, CornerRadius::same(99), stroke, StrokeKind::Inside);
+        p.rect_filled(rect, CornerRadius::ZERO, fill);
+        p.rect_stroke(rect, CornerRadius::ZERO, stroke, StrokeKind::Inside);
 
-        let dot_pos = Pos2::new(rect.left() + 13.0, rect.center().y);
-        p.circle_filled(
-            dot_pos,
-            3.5,
+        let swatch = Rect::from_center_size(
+            Pos2::new(rect.left() + 13.0, rect.center().y),
+            Vec2::splat(8.0),
+        );
+        p.rect_filled(
+            swatch,
+            CornerRadius::ZERO,
             if enabled {
-                dot_color
+                swatch_color
             } else {
                 pal.muted.gamma_multiply(0.5)
             },
         );
-        let text_pos = Pos2::new(rect.left() + 23.0, rect.center().y - galley.size().y * 0.5);
-        p.galley(text_pos, galley, text_col);
+        p.rect_stroke(
+            swatch,
+            CornerRadius::ZERO,
+            Stroke::new(1.0, pal.ink),
+            StrokeKind::Inside,
+        );
+
+        let galley = egui::WidgetText::from(text_semibold(label, 12.5, fg)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Body,
+        );
+        let text_pos = Pos2::new(rect.left() + 24.0, rect.center().y - galley.size().y * 0.5);
+        p.galley(text_pos, galley, fg);
     }
     resp
 }
 
-fn paint_audio_meter(ui: &mut Ui, state: &DesktopAppState, pal: &DesktopPalette) {
-    let desired = Vec2::new(ui.available_width().max(180.0), 62.0);
-    let (rect, _resp) = ui.allocate_exact_size(desired, Sense::hover());
+fn paint_audio_meter(ui: &mut Ui, state: &DesktopAppState, pal: &DesktopPalette, tooltip: &str) {
+    let desired = Vec2::new(ui.available_width().max(180.0), 48.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
+    resp.on_hover_text(tooltip);
     let painter = ui.painter_at(rect);
 
-    painter.rect_filled(rect, CornerRadius::same(10), pal.recessed);
+    painter.rect_filled(rect, CornerRadius::ZERO, pal.recessed);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(10),
-        Stroke::new(1.0, pal.rule.gamma_multiply(0.6)),
+        CornerRadius::ZERO,
+        Stroke::new(1.5, pal.ink),
         StrokeKind::Inside,
     );
 
-    let pad = 8.0;
-    let inner = rect.shrink(pad);
+    let inner = rect.shrink2(Vec2::new(8.0, 6.0));
 
-    // Subtle horizontal level guides
-    for frac in [0.33_f32, 0.66] {
-        let y = inner.bottom() - inner.height() * frac;
-        painter.line_segment(
-            [Pos2::new(inner.left(), y), Pos2::new(inner.right(), y)],
-            Stroke::new(0.8, pal.rule.gamma_multiply(0.32)),
-        );
-    }
+    // Subtle reference hairline
+    let mid_y = inner.bottom() - inner.height() * 0.5;
+    painter.line_segment(
+        [
+            Pos2::new(inner.left(), mid_y),
+            Pos2::new(inner.right(), mid_y),
+        ],
+        Stroke::new(1.0, pal.rule.gamma_multiply(0.4)),
+    );
 
     let count = state.rms_history.len().max(1);
     let bar_w = (inner.width() / count as f32).max(2.0);
@@ -614,25 +680,26 @@ fn paint_audio_meter(ui: &mut Ui, state: &DesktopAppState, pal: &DesktopPalette)
             Pos2::new(x0, inner.bottom() - h),
             Pos2::new(x1, inner.bottom()),
         );
+        // Two-pass Overprint bars: Pass-1 Sky Blue signal, Pass-2 Bubblegum Pink drop peaks
         let col = if rms >= state.config.audio.min_rms {
-            if state.telemetry.peak_snr >= state.config.audio.min_snr_ratio {
-                pal.accent
+            if state.telemetry.peak_snr >= state.config.audio.min_snr_ratio && h_frac >= 0.52 {
+                pal.pass2
             } else {
-                pal.ok
+                pal.accent
             }
         } else {
-            pal.rule.gamma_multiply(0.95)
+            pal.rule
         };
-        painter.rect_filled(bar_rect, CornerRadius::same(2), col);
+        painter.rect_filled(bar_rect, CornerRadius::ZERO, col);
     }
 
-    // Min RMS gate threshold hairline
+    // Quiet threshold hairline in Pass-2 Pink
     let thresh_y = inner.bottom() - inner.height() * norm_rms(state.config.audio.min_rms);
     painter.line_segment(
         [
             Pos2::new(inner.left(), thresh_y),
             Pos2::new(inner.right(), thresh_y),
         ],
-        Stroke::new(1.0, pal.accent.gamma_multiply(0.55)),
+        Stroke::new(1.5, pal.pass2),
     );
 }
