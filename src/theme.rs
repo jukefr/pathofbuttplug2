@@ -19,6 +19,7 @@ pub struct Theme {
 
 pub const THEME_NAMES: &[&str] = &[
     "adaptive",
+    "trans-pride",
     "tokyo-night",
     "catppuccin-mocha",
     "dracula",
@@ -29,6 +30,20 @@ pub const THEME_NAMES: &[&str] = &[
 
 pub fn resolve_theme(name: &str) -> Theme {
     match name.trim().to_lowercase().as_str() {
+        "trans-pride" => Theme {
+            bg: Color::Rgb(17, 19, 30),
+            fg: Color::Rgb(242, 245, 252),
+            muted: Color::Rgb(158, 170, 196),
+            accent: Color::Rgb(91, 206, 250),
+            ok: Color::Rgb(146, 224, 186),
+            warn: Color::Rgb(245, 169, 184),
+            err: Color::Rgb(250, 130, 152),
+            border: Color::Rgb(62, 74, 102),
+            selected_bg: Color::Rgb(36, 46, 72),
+            selected_fg: Color::Rgb(250, 252, 255),
+            selected_accent: Color::Rgb(138, 222, 255),
+            selected_muted: Color::Rgb(200, 212, 236),
+        },
         "tokyo-night" => Theme {
             bg: Color::Rgb(26, 27, 38),
             fg: Color::Rgb(192, 202, 245),

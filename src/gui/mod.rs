@@ -7,7 +7,10 @@ mod theme_egui;
 mod vibrations;
 
 use crate::gui::state::{BgUpdate, DesktopAppState, DesktopLaunchContext, NavTab, ToastKind};
-use crate::gui::theme_egui::{DesktopPalette, apply_desktop_theme, pill_badge};
+use crate::gui::theme_egui::{
+    DesktopPalette, apply_desktop_theme, ghost_button, human_tier_name, secondary_button,
+    status_indicator, text_semibold, vertical_hairline,
+};
 use crate::icon::{TrayStatusKind, render_app_icon_rgba};
 use crate::tray::{TrayCommand, TraySnapshot};
 use anyhow::{Context, Result};
@@ -827,23 +830,34 @@ fn render_desktop_shell(
         }
     });
 
-    // Persistent Top Header Bar
+    // Unified Hallmark Ribbon Top Navigation Bar (eliminates heavy 2002 left sidebar for 5 destinations)
     egui::Panel::top("desktop_top_bar")
-        .exact_size(56.0)
+        .exact_size(58.0)
         .frame(
             egui::Frame::new()
-                .fill(pal.sidebar_bg)
-                .stroke(Stroke::new(1.0, pal.border.gamma_multiply(0.65)))
-                .inner_margin(Margin::symmetric(16, 10)),
+                .fill(pal.chrome_bg)
+                .stroke(Stroke::NONE)
+                .inner_margin(Margin::symmetric(16, 8)),
         )
         .show(ui, |ui| {
+            // Subtle bottom 1px hairline under top bar
+            let bar_rect = ui.max_rect();
+            ui.painter().line_segment(
+                [
+                    egui::pos2(bar_rect.left() - 16.0, bar_rect.bottom() + 8.0),
+                    egui::pos2(bar_rect.right() + 16.0, bar_rect.bottom() + 8.0),
+                ],
+                Stroke::new(1.0, pal.rule.gamma_multiply(0.7)),
+            );
+
             ui.horizontal_centered(|ui| {
-                // Brand emblem + title
+                ui.spacing_mut().item_spacing.x = 6.0;
+                // Brand jewel + wordmark
                 let (dot_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(14.0, 14.0), egui::Sense::hover());
+                    ui.allocate_exact_size(Vec2::new(16.0, 16.0), egui::Sense::hover());
                 let p = ui.painter_at(dot_rect);
                 let emblem_col = if state.service_state.active_tier.is_some() {
-                    pal.warn
+                    pal.accent
                 } else if state.bridge_status.connected
                     && !state.bridge_status.device_details.is_empty()
                 {
@@ -851,79 +865,75 @@ fn render_desktop_shell(
                 } else {
                     pal.accent
                 };
-                p.circle_filled(dot_rect.center(), 6.0, emblem_col);
-
-                ui.label(RichText::new("Path of Buttplug 2").size(16.0).strong());
-                ui.label(
-                    RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                        .size(11.5)
-                        .color(pal.muted),
+                p.circle_stroke(
+                    dot_rect.center(),
+                    7.0,
+                    Stroke::new(1.3, emblem_col.gamma_multiply(0.55)),
                 );
+                p.circle_filled(dot_rect.center(), 3.6, emblem_col);
+
+                ui.label(text_semibold("Path of Buttplug 2", 14.0, pal.fg));
                 ui.add_space(10.0);
 
-                // Clickable Toy Status Pill
-                let (toy_text, toy_col) = if let Some(ref tier) = state.service_state.active_tier {
-                    (format!("VIBRATING: {}", tier.to_uppercase()), pal.warn)
-                } else if let Some(ref dev) = state.bridge_status.device_name {
-                    (format!("Toy: {dev}"), pal.ok)
-                } else if state.bridge_status.scanning {
-                    ("Scanning…".to_string(), pal.accent)
-                } else {
-                    ("No Toy Connected".to_string(), pal.muted)
-                };
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(&toy_text)
-                                .size(12.0)
-                                .strong()
-                                .color(if pal.dark { toy_col } else { pal.fg }),
-                        )
-                        .fill(toy_col.gamma_multiply(if pal.dark { 0.16 } else { 0.12 }))
-                        .stroke(Stroke::new(1.0, toy_col.gamma_multiply(0.55)))
-                        .corner_radius(CornerRadius::same(99)),
-                    )
-                    .clicked()
-                {
-                    state.switch_tab(NavTab::Devices);
+                // 5 Clean Top-Level Navigation Tabs
+                let nav_items = [
+                    (NavTab::Dashboard, "Dashboard"),
+                    (NavTab::Devices, "Devices"),
+                    (NavTab::Vibrations, "Vibrations"),
+                    (NavTab::FilterStudio, "Filters"),
+                    (NavTab::Settings, "Settings"),
+                ];
+                for (tab, label) in nav_items {
+                    let selected = state.active_tab == tab;
+                    let col = if selected { pal.fg } else { pal.muted };
+                    let galley = egui::WidgetText::from(text_semibold(label, 13.0, col))
+                        .into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Extend),
+                            f32::INFINITY,
+                            egui::TextStyle::Body,
+                        );
+                    let desired = Vec2::new(galley.size().x + 14.0, 34.0);
+                    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+                    if ui.is_rect_visible(rect) {
+                        let painter = ui.painter();
+                        if selected {
+                            let bar_bottom = bar_rect.bottom() + 8.0;
+                            painter.line_segment(
+                                [
+                                    egui::pos2(rect.left() + 6.0, bar_bottom - 1.0),
+                                    egui::pos2(rect.right() - 6.0, bar_bottom - 1.0),
+                                ],
+                                Stroke::new(2.0, pal.accent),
+                            );
+                        } else if resp.hovered() {
+                            painter.rect_filled(
+                                rect,
+                                CornerRadius::same(8),
+                                pal.surface.gamma_multiply(0.85),
+                            );
+                        }
+                        let draw_col = if selected || resp.hovered() {
+                            pal.fg
+                        } else {
+                            pal.muted
+                        };
+                        let text_pos = rect.center() - galley.size() * 0.5;
+                        painter.galley(text_pos, galley, draw_col);
+                    }
+                    if resp.clicked() {
+                        state.switch_tab(tab);
+                    }
                 }
 
-                // Audio Status Pill
-                let (aud_text, aud_col) = if state.capture_status.last_error.is_some() {
-                    ("Audio Err", pal.err)
-                } else if state.capture_status.active {
-                    ("Audio Live", pal.ok)
-                } else {
-                    ("Audio Init", pal.warn)
-                };
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(aud_text)
-                                .size(12.0)
-                                .strong()
-                                .color(if pal.dark { aud_col } else { pal.fg }),
-                        )
-                        .fill(aud_col.gamma_multiply(if pal.dark { 0.16 } else { 0.12 }))
-                        .stroke(Stroke::new(1.0, aud_col.gamma_multiply(0.55)))
-                        .corner_radius(CornerRadius::same(99)),
-                    )
-                    .clicked()
-                {
-                    state.switch_tab(NavTab::Settings);
-                }
-
-                // Right-aligned critical actions: Emergency Stop & Hide to Tray
+                // Right-aligned safety & tray controls
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let stop_btn = egui::Button::new(
-                        RichText::new("STOP ALL TOYS")
-                            .size(12.5)
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(Color32::from_rgb(208, 42, 62))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(255, 118, 132)))
-                    .corner_radius(CornerRadius::same(6));
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let stop_btn = egui::Button::new(text_semibold("Stop", 12.5, pal.err_fg))
+                        .fill(pal.err)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(99))
+                        .min_size(Vec2::new(60.0, 30.0));
                     if ui
                         .add(stop_btn)
                         .on_hover_text("Emergency stop all connected haptic devices (Ctrl+Shift+S)")
@@ -934,189 +944,189 @@ fn render_desktop_shell(
 
                     if tray_enabled
                         && ui
-                            .button("Hide to Tray")
+                            .add(secondary_button("Hide to Tray", pal).min_size(Vec2::new(0.0, 30.0)))
                             .on_hover_text(
-                                "Hide dashboard window while keeping detectors & haptics running in your taskbar/tray",
+                                "Hide window while keeping detectors and haptics running in the system tray",
                             )
                             .clicked()
                     {
                         state.pending_minimize_to_tray = true;
                     }
 
-                    pill_badge(
-                        ui,
-                        &format!(
-                            "CAP {}%",
-                            (state.config.safety.max_intensity * 100.0).round() as u32
-                        ),
-                        pal.warn,
-                        pal.dark,
+                    let cap_txt = format!(
+                        "Cap {}%",
+                        (state.config.safety.max_intensity * 100.0).round() as u32
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new(text_semibold(cap_txt, 12.0, pal.accent))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                        )
+                        .on_hover_text("Global intensity safety cap — click to adjust in Vibrations")
+                        .clicked()
+                    {
+                        state.switch_tab(NavTab::Vibrations);
+                    }
+                });
+            });
+        });
+
+    // Quiet 34px Bottom Status Footer Strip (live toy + audio + API + Quit Daemon)
+    egui::Panel::bottom("desktop_status_footer")
+        .exact_size(34.0)
+        .frame(
+            egui::Frame::new()
+                .fill(pal.chrome_bg)
+                .stroke(Stroke::NONE)
+                .inner_margin(Margin::symmetric(20, 6)),
+        )
+        .show(ui, |ui| {
+            let bar_rect = ui.max_rect();
+            ui.painter().line_segment(
+                [
+                    egui::pos2(bar_rect.left() - 20.0, bar_rect.top() - 6.0),
+                    egui::pos2(bar_rect.right() + 20.0, bar_rect.top() - 6.0),
+                ],
+                Stroke::new(1.0, pal.rule.gamma_multiply(0.65)),
+            );
+
+            ui.horizontal_centered(|ui| {
+                // Live toy state
+                let (toy_text, toy_col) = if let Some(ref tier) = state.service_state.active_tier {
+                    (format!("Vibrating: {}", human_tier_name(tier)), pal.accent)
+                } else if let Some(ref dev) = state.bridge_status.device_name {
+                    (format!("Toy: {dev}"), pal.ok)
+                } else if state.bridge_status.scanning {
+                    ("Scanning for toys...".to_string(), pal.accent)
+                } else {
+                    ("No toy connected".to_string(), pal.muted)
+                };
+                status_indicator(ui, &toy_text, toy_col, pal);
+
+                vertical_hairline(ui, 14.0, pal);
+
+                // Live audio state
+                let (aud_text, aud_col) = if state.capture_status.last_error.is_some() {
+                    ("Audio error", pal.err)
+                } else if state.capture_status.active {
+                    ("Audio live", pal.ok)
+                } else {
+                    ("Audio starting...", pal.warn)
+                };
+                status_indicator(ui, aud_text, aud_col, pal);
+
+                if let Some(port) = state.active_http_port {
+                    vertical_hairline(ui, 14.0, pal);
+                    ui.label(
+                        RichText::new(format!("127.0.0.1:{port}"))
+                            .monospace()
+                            .size(11.0)
+                            .color(pal.muted),
+                    );
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let quit_resp = ui
+                        .add(
+                            egui::Button::new(text_semibold("Quit daemon", 11.5, pal.err))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                        )
+                        .on_hover_text(
+                            "Stop all toys, disconnect Buttplug server, and exit completely (Ctrl+Q)",
+                        );
+                    if quit_resp.clicked() {
+                        state.pending_quit_daemon = true;
+                    }
+                    ui.label(
+                        RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                            .size(11.0)
+                            .color(pal.muted),
                     );
                 });
             });
         });
 
-    // Left Navigation Rail
-    egui::Panel::left("desktop_nav_rail")
-        .resizable(false)
-        .exact_size(196.0)
-        .frame(
-            egui::Frame::new()
-                .fill(pal.sidebar_bg)
-                .stroke(Stroke::new(1.0, pal.border.gamma_multiply(0.55)))
-                .inner_margin(Margin::same(12)),
-        )
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new("NAVIGATION")
-                    .size(10.5)
-                    .strong()
-                    .color(pal.muted),
-            );
-            ui.add_space(6.0);
-
-            let nav_items = [
-                (NavTab::Dashboard, "Dashboard", "Live drops & audio"),
-                (NavTab::Devices, "Devices & Server", "Bluetooth & Intiface"),
-                (NavTab::Vibrations, "Vibrations", "Patterns & safety"),
-                (
-                    NavTab::FilterStudio,
-                    "Setup & Filters",
-                    "Wizard, WAVs & test",
-                ),
-                (NavTab::Settings, "Settings", "Audio, tray & themes"),
-            ];
-
-            for (tab, title, subtitle) in nav_items {
-                let selected = state.active_tab == tab;
-                let fill = if selected {
-                    pal.accent
-                        .gamma_multiply(if pal.dark { 0.22 } else { 0.14 })
-                } else {
-                    Color32::TRANSPARENT
-                };
-                let stroke = if selected {
-                    Stroke::new(1.2, pal.accent.gamma_multiply(0.85))
-                } else {
-                    Stroke::NONE
-                };
-
-                let resp = egui::Frame::new()
-                    .fill(fill)
-                    .stroke(stroke)
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_min_width(152.0);
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(title).size(13.5).strong().color(if selected {
-                                pal.accent
-                            } else {
-                                pal.fg
-                            }));
-                            ui.label(RichText::new(subtitle).size(11.0).color(pal.muted));
-                        });
-                    })
-                    .response
-                    .interact(egui::Sense::click());
-                if resp.clicked() {
-                    state.switch_tab(tab);
-                }
-                ui.add_space(4.0);
-            }
-
-            // Bottom daemon status & Quit Daemon control
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                if ui
-                    .add_sized(
-                        Vec2::new(172.0, 30.0),
-                        egui::Button::new(
-                            RichText::new("Quit Daemon")
-                                .size(12.5)
-                                .strong()
-                                .color(pal.err),
-                        )
-                        .fill(pal.err.gamma_multiply(if pal.dark { 0.14 } else { 0.08 }))
-                        .stroke(Stroke::new(1.0, pal.err.gamma_multiply(0.55))),
-                    )
-                    .on_hover_text(
-                        "Stop all toys, disconnect Buttplug server, and exit completely (Ctrl+Q)",
-                    )
-                    .clicked()
-                {
-                    state.pending_quit_daemon = true;
-                }
-
-                ui.add_space(6.0);
-                if tray_enabled {
-                    ui.label(
-                        RichText::new("Closing window keeps daemon in taskbar tray.")
-                            .size(10.5)
-                            .color(pal.muted),
-                    );
-                }
-                if let Some(port) = state.active_http_port {
-                    ui.label(
-                        RichText::new(format!("API: 127.0.0.1:{port}"))
-                            .monospace()
-                            .size(10.5)
-                            .color(pal.muted),
-                    );
-                }
-                ui.separator();
-            });
-        });
-
-    // Main Content Area
+    // Main Content Area (capped & centered at 1040px so wide monitors breathe gracefully)
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
                 .fill(pal.bg)
-                .inner_margin(Margin::same(18)),
+                .inner_margin(Margin::symmetric(24, 16)),
         )
         .show(ui, |ui| {
-            // Optional update-available notification banner at top of content
-            if let Some(ref info) = state.update_info.clone() {
-                egui::Frame::new()
-                    .fill(pal.ok.gamma_multiply(if pal.dark { 0.14 } else { 0.10 }))
-                    .stroke(Stroke::new(1.0, pal.ok.gamma_multiply(0.65)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Update available: {} (you have v{})",
-                                    info.latest_tag, info.current_version
-                                ))
-                                .strong()
-                                .color(pal.ok),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.button("Review & Update >").clicked() {
-                                        state.switch_tab(NavTab::Settings);
-                                    }
-                                },
-                            );
-                        });
-                    });
-                ui.add_space(10.0);
-            }
+            let full_w = ui.available_width();
+            let content_w = full_w.min(1040.0);
+            let side_pad = ((full_w - content_w) * 0.5).max(0.0);
 
             egui::ScrollArea::vertical()
                 .id_salt("desktop_main_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    match state.active_tab {
-                        NavTab::Dashboard => dashboard::render_dashboard(ui, state, pal),
-                        NavTab::Devices => devices::render_devices(ui, state, pal),
-                        NavTab::Vibrations => vibrations::render_vibrations(ui, state, pal),
-                        NavTab::FilterStudio => filter_studio::render_filter_studio(ui, state, pal),
-                        NavTab::Settings => settings::render_settings(ui, state, pal),
-                    }
-                    ui.add_space(24.0);
+                    ui.horizontal(|ui| {
+                        if side_pad > 0.0 {
+                            ui.add_space(side_pad);
+                        }
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(content_w, 0.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.set_min_width(content_w);
+                                ui.set_max_width(content_w);
+
+                                // Optional update-available notification bar
+                                if let Some(ref info) = state.update_info.clone() {
+                                    egui::Frame::new()
+                                        .fill(pal.surface)
+                                        .stroke(Stroke::new(1.0, pal.ok.gamma_multiply(0.55)))
+                                        .corner_radius(CornerRadius::same(12))
+                                        .inner_margin(Margin::symmetric(16, 10))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(text_semibold(
+                                                    format!(
+                                                        "Update available: {} (current v{})",
+                                                        info.latest_tag, info.current_version
+                                                    ),
+                                                    13.0,
+                                                    pal.ok,
+                                                ));
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if ui
+                                                            .add(ghost_button("Review update", pal))
+                                                            .clicked()
+                                                        {
+                                                            state.switch_tab(NavTab::Settings);
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(14.0);
+                                }
+
+                                match state.active_tab {
+                                    NavTab::Dashboard => {
+                                        dashboard::render_dashboard(ui, state, pal)
+                                    }
+                                    NavTab::Devices => devices::render_devices(ui, state, pal),
+                                    NavTab::Vibrations => {
+                                        vibrations::render_vibrations(ui, state, pal)
+                                    }
+                                    NavTab::FilterStudio => {
+                                        filter_studio::render_filter_studio(ui, state, pal)
+                                    }
+                                    NavTab::Settings => settings::render_settings(ui, state, pal),
+                                }
+                                ui.add_space(28.0);
+                            },
+                        );
+                    });
                 });
         });
 
@@ -1131,11 +1141,11 @@ fn render_desktop_shell(
         ui.ctx().request_repaint_after(Duration::from_millis(500));
     }
 
-    // Floating Toast Notifications (bottom-right)
+    // Floating Toast Notifications (bottom-right, above status strip)
     if !state.toasts.is_empty() {
         let toasts = state.toasts.clone();
         egui::Area::new(egui::Id::unique("desktop_toast_area"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -18.0))
+            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -44.0))
             .interactable(false)
             .show(ui.ctx(), |ui| {
                 ui.vertical(|ui| {
@@ -1147,15 +1157,15 @@ fn render_desktop_shell(
                             ToastKind::Error => pal.err,
                         };
                         egui::Frame::new()
-                            .fill(pal.card_bg)
-                            .stroke(Stroke::new(1.3, accent))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(12, 8))
+                            .fill(pal.surface_raised)
+                            .stroke(Stroke::new(1.0, accent.gamma_multiply(0.65)))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(14, 9))
                             .show(ui, |ui| {
                                 ui.set_max_width(360.0);
                                 ui.label(RichText::new(&toast.text).size(12.5).color(pal.fg));
                             });
-                        ui.add_space(5.0);
+                        ui.add_space(6.0);
                     }
                 });
             });
@@ -2866,39 +2876,39 @@ mod tests {
                 "Dashboard welcome subtitle ({sub_rect:?}) must not overlap Launch Setup Wizard ({wiz_btn:?}) at {size:?}"
             );
             for card in [
-                "Haptic Toy & Server",
-                "Passive PoE2 Detectors",
-                "Live Audio DSP Meter",
-                "Safety & Session Stats",
+                "Haptic device",
+                "Audio signal",
+                "Session & safety",
+                "Passive detectors",
             ] {
                 let r = find_text_rect_in_shapes(&out.shapes, card)
-                    .unwrap_or_else(|| panic!("Dashboard card '{card}' missing at {size:?}"));
+                    .unwrap_or_else(|| panic!("Dashboard section '{card}' missing at {size:?}"));
                 assert!(
                     r.right() <= size.x,
-                    "Dashboard card '{card}' ({r:?}) clipped past viewport width {} at {size:?}",
+                    "Dashboard section '{card}' ({r:?}) clipped past viewport width {} at {size:?}",
                     size.x
                 );
             }
 
-            // Top bar: right-aligned CAP badge must not overlap Hide to Tray button.
-            let cap_badge = find_text_rect_in_shapes(&out.shapes, "CAP ")
-                .expect("top bar CAP pill_badge must render");
+            // Top bar: right-aligned Cap indicator must not overlap Hide to Tray button.
+            let cap_badge = find_text_rect_in_shapes(&out.shapes, "Cap ")
+                .expect("top bar Cap indicator must render");
             let hide_btn = find_text_rect_in_shapes(&out.shapes, "Hide to Tray")
                 .expect("top bar Hide to Tray button must render");
             assert!(
                 !cap_badge.intersects(hide_btn),
-                "top bar CAP badge ({cap_badge:?}) must not overlap Hide to Tray ({hide_btn:?}) at {size:?}"
+                "top bar Cap indicator ({cap_badge:?}) must not overlap Hide to Tray ({hide_btn:?}) at {size:?}"
             );
 
-            // Devices: both server-mode cards and SELECTED/DISCONNECTED badges must fit inside the viewport.
+            // Devices: segmented server switcher and status indicators must fit inside the viewport.
             state.active_tab = NavTab::Devices;
             let _ = run_shell_frame(&ctx, &mut state, &pal, size, Vec::new(), true);
             let out = run_shell_frame(&ctx, &mut state, &pal, size, Vec::new(), true);
             for item in [
                 "Built-in Buttplug v4 Server",
                 "External Intiface Central",
-                "SELECTED",
-                "DISCONNECTED",
+                "Active:",
+                "Disconnected",
             ] {
                 let r = find_text_rect_in_shapes(&out.shapes, item)
                     .unwrap_or_else(|| panic!("Devices '{item}' missing at {size:?}"));
@@ -2928,6 +2938,33 @@ mod tests {
                     r.right() <= size.x - 16.0,
                     "Vibrations '{item}' ({r:?}) clipped past card/viewport width {} at {size:?}",
                     size.x
+                );
+            }
+            // Verify tier rail names never collide with Play, and step controls never collide with Up/Down
+            if let (Some(mv), Some(play)) = (
+                find_text_rect_in_shapes(&out.shapes, "Maybe Valuable"),
+                find_text_rect_in_shapes(&out.shapes, "Play"),
+            ) {
+                assert!(
+                    !mv.intersects(play),
+                    "Vibrations tier name ({mv:?}) must not overlap Play ({play:?}) at {size:?}"
+                );
+            }
+            let tall_out = run_shell_frame(
+                &ctx,
+                &mut state,
+                &pal,
+                egui::Vec2::new(size.x, 1100.0),
+                Vec::new(),
+                true,
+            );
+            if let (Some(pause), Some(down)) = (
+                find_text_rect_in_shapes(&tall_out.shapes, "Pause:"),
+                find_text_rect_in_shapes(&tall_out.shapes, "Down"),
+            ) {
+                assert!(
+                    !pause.intersects(down),
+                    "Vibrations step Pause ({pause:?}) must not overlap Down ({down:?}) at {size:?}"
                 );
             }
 

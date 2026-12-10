@@ -8,7 +8,7 @@ Cross-platform Rust Buttplug v4 haptic bridge for Path of Exile 2 that reacts to
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](https://github.com/jukefr/pathofbuttplug2/blob/main/LICENSE)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-Support-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white)](https://ko-fi.com/cmoswipe)
 
-![Path of Buttplug 2 Desktop App reacting to mock Path of Exile 2 loot drops and Client.txt level-ups with a live vibrating device visualizer, pattern studio, and taskbar tray menu](./assets/desktop-preview.gif)
+![Path of Buttplug 2 Desktop App reacting to mock Path of Exile 2 loot drops and Client.txt level-ups with a live vibrating device visualizer, pattern studio, and taskbar tray menu](./assets/desktop-ribbon-demo.gif)
 
 ## Install
 
