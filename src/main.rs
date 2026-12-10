@@ -287,7 +287,7 @@ fn run_desktop_entry(rt: &tokio::runtime::Runtime, opts: DesktopRunOptions) -> R
     {
         let _ = (rt, opts);
         bail!(
-            "This binary was built without the `desktop` GUI feature. Use `pathofbuttplug2 tui` for the terminal dashboard or install the Desktop release build."
+            "This binary was built without the `desktop` GUI feature (static headless/TUI build). Use `pathofbuttplug2 tui`, or install the Desktop release build via: curl -fsSL https://raw.githubusercontent.com/jukefr/pathofbuttplug2/main/install.sh | sh"
         );
     }
 
@@ -1048,6 +1048,20 @@ async fn handle_update(check_only: bool) -> Result<()> {
         installed_path.display(),
         info.latest_tag
     );
+    if std::env::var("PATHOFBUTTPLUG2_NO_DESKTOP_ENTRY")
+        .ok()
+        .as_deref()
+        != Some("1")
+        && !info.asset_name.contains("musl")
+        && std::process::Command::new(&installed_path)
+            .args(["desktop-entry", "install"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    {
+        println!("Updated desktop application launcher shortcut & icon.");
+    }
     Ok(())
 }
 

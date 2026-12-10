@@ -1,8 +1,8 @@
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 use flate2::Compression;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 use flate2::write::ZlibEncoder;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 use std::io::Write;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -148,7 +148,7 @@ pub fn rgba_to_argb32_be(rgba: &[u8]) -> Vec<u8> {
 }
 
 /// Encode raw RGBA8 pixels into a standards-compliant PNG byte buffer (using `flate2`).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     assert_eq!(rgba.len(), (width * height * 4) as usize);
 
@@ -186,7 +186,35 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     png
 }
 
-#[cfg(any(target_os = "linux", test))]
+/// Encode raw RGBA8 pixels into a Windows `.ico` container wrapping an embedded PNG image.
+/// Supported natively on Windows Vista/10/11 for Start Menu and taskbar shortcuts.
+#[cfg(any(target_os = "windows", test))]
+pub fn encode_rgba_ico(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    assert!(
+        (1..=256).contains(&width) && (1..=256).contains(&height),
+        "ICO dimensions must be in 1..=256"
+    );
+    let png = encode_rgba_png(width, height, rgba);
+    let mut ico = Vec::with_capacity(22 + png.len());
+    // ICONDIR (6 bytes): reserved=0, type=1 (ICO), count=1
+    ico.extend_from_slice(&0u16.to_le_bytes());
+    ico.extend_from_slice(&1u16.to_le_bytes());
+    ico.extend_from_slice(&1u16.to_le_bytes());
+    // ICONDIRENTRY (16 bytes): width/height (0 means 256), color_count=0, reserved=0,
+    // planes=1, bit_count=32, bytes_in_res, image_offset=22
+    ico.push(if width >= 256 { 0 } else { width as u8 });
+    ico.push(if height >= 256 { 0 } else { height as u8 });
+    ico.push(0);
+    ico.push(0);
+    ico.extend_from_slice(&1u16.to_le_bytes());
+    ico.extend_from_slice(&32u16.to_le_bytes());
+    ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
+    ico.extend_from_slice(&22u32.to_le_bytes());
+    ico.extend_from_slice(&png);
+    ico
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(chunk_type);
@@ -195,7 +223,7 @@ fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc.to_be_bytes());
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 fn crc32_png(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in chunk_type.iter().chain(data.iter()) {
@@ -256,5 +284,18 @@ mod tests {
         assert_eq!((w, h), (64, 64));
         assert!(png.windows(4).any(|w| w == b"IDAT"));
         assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+    }
+
+    #[test]
+    fn encodes_valid_windows_ico_wrapping_256px_png() {
+        let rgba = render_app_icon_rgba(256, TrayStatusKind::Ready);
+        let ico = encode_rgba_ico(256, 256, &rgba);
+        assert_eq!(&ico[0..6], &[0, 0, 1, 0, 1, 0]);
+        assert_eq!((ico[6], ico[7]), (0, 0)); // 0 denotes 256px in ICO header
+        let img_len = u32::from_le_bytes([ico[14], ico[15], ico[16], ico[17]]) as usize;
+        let img_off = u32::from_le_bytes([ico[18], ico[19], ico[20], ico[21]]) as usize;
+        assert_eq!(img_off, 22);
+        assert_eq!(img_len + 22, ico.len());
+        assert_eq!(&ico[22..30], &[137, 80, 78, 71, 13, 10, 26, 10]);
     }
 }

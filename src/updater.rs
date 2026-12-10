@@ -40,34 +40,78 @@ pub fn current_version() -> Version {
     Version::parse(env!("CARGO_PKG_VERSION")).expect("CARGO_PKG_VERSION is valid semver")
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn linux_prefer_desktop_asset(
+    compiled_desktop: bool,
+    env_headless: bool,
+    env_desktop: bool,
+    has_glibc_loader: bool,
+    has_gui_session: bool,
+) -> bool {
+    if env_headless {
+        return false;
+    }
+    if env_desktop || compiled_desktop {
+        return true;
+    }
+    has_glibc_loader && has_gui_session
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn linux_runtime_prefer_desktop() -> bool {
+    let env_headless = std::env::var("PATHOFBUTTPLUG2_HEADLESS").ok().as_deref() == Some("1");
+    let env_desktop = std::env::var("PATHOFBUTTPLUG2_DESKTOP").ok().as_deref() == Some("1");
+    let has_gui_session = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    #[cfg(target_arch = "x86_64")]
+    let has_glibc_loader = Path::new("/lib64/ld-linux-x86-64.so.2").exists()
+        || Path::new("/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2").exists();
+    #[cfg(target_arch = "aarch64")]
+    let has_glibc_loader = Path::new("/lib/ld-linux-aarch64.so.1").exists()
+        || Path::new("/lib64/ld-linux-aarch64.so.1").exists();
+    linux_prefer_desktop_asset(
+        cfg!(feature = "desktop"),
+        env_headless,
+        env_desktop,
+        has_glibc_loader,
+        has_gui_session,
+    )
+}
+
 pub fn target_asset_suffixes() -> Vec<&'static str> {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "desktop"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        vec![
-            "x86_64-unknown-linux-gnu.tar.gz",
-            "x86_64-unknown-linux-musl.tar.gz",
-        ]
+        if linux_runtime_prefer_desktop() {
+            vec![
+                "x86_64-unknown-linux-gnu.tar.gz",
+                "x86_64-unknown-linux-musl.tar.gz",
+            ]
+        } else {
+            vec![
+                "x86_64-unknown-linux-musl.tar.gz",
+                "x86_64-unknown-linux-gnu.tar.gz",
+            ]
+        }
     }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "desktop")))]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        vec![
-            "x86_64-unknown-linux-musl.tar.gz",
-            "x86_64-unknown-linux-gnu.tar.gz",
-        ]
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64", feature = "desktop"))]
-    {
-        vec![
-            "aarch64-unknown-linux-gnu.tar.gz",
-            "aarch64-unknown-linux-musl.tar.gz",
-        ]
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64", not(feature = "desktop")))]
-    {
-        vec![
-            "aarch64-unknown-linux-musl.tar.gz",
-            "aarch64-unknown-linux-gnu.tar.gz",
-        ]
+        if linux_runtime_prefer_desktop() {
+            vec![
+                "aarch64-unknown-linux-gnu.tar.gz",
+                "aarch64-unknown-linux-musl.tar.gz",
+            ]
+        } else {
+            vec![
+                "aarch64-unknown-linux-musl.tar.gz",
+                "aarch64-unknown-linux-gnu.tar.gz",
+            ]
+        }
     }
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
@@ -551,13 +595,28 @@ mod tests {
         );
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     fn linux_target_suffix_preference_matches_desktop_feature() {
+        // Explicit env flags win.
+        assert!(!linux_prefer_desktop_asset(true, true, false, true, true));
+        assert!(linux_prefer_desktop_asset(false, false, true, false, false));
+        // Compiled desktop stays desktop even over SSH.
+        assert!(linux_prefer_desktop_asset(true, false, false, true, false));
+        // Headless/musl binary running in a glibc GUI session upgrades to Desktop.
+        assert!(linux_prefer_desktop_asset(false, false, false, true, true));
+        // Headless SSH or non-glibc (Alpine/musl) stays on static musl.
+        assert!(!linux_prefer_desktop_asset(
+            false, false, false, true, false
+        ));
+        assert!(!linux_prefer_desktop_asset(
+            false, false, false, false, true
+        ));
+
         let suffixes = target_asset_suffixes();
-        #[cfg(feature = "desktop")]
-        assert_eq!(suffixes[0], "x86_64-unknown-linux-gnu.tar.gz");
-        #[cfg(not(feature = "desktop"))]
-        assert_eq!(suffixes[0], "x86_64-unknown-linux-musl.tar.gz");
+        assert_eq!(suffixes.len(), 2);
     }
 }

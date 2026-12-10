@@ -1,5 +1,9 @@
+#[cfg(target_os = "windows")]
+use crate::icon::encode_rgba_ico;
 #[cfg(any(target_os = "linux", test))]
-use crate::icon::{TrayStatusKind, encode_rgba_png, render_app_icon_rgba};
+use crate::icon::encode_rgba_png;
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+use crate::icon::{TrayStatusKind, render_app_icon_rgba};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::fs;
@@ -161,11 +165,15 @@ fn install_linux_files_into(
 }
 
 #[cfg(target_os = "windows")]
-fn windows_shortcut_paths() -> Result<(PathBuf, PathBuf)> {
+fn windows_shortcut_paths() -> Result<(PathBuf, PathBuf, PathBuf)> {
     let appdata = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .or_else(dirs::config_dir)
         .context("Could not resolve %APPDATA% for Windows Start Menu shortcuts")?;
+    let local_appdata = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(dirs::data_local_dir)
+        .unwrap_or_else(|| appdata.clone());
     let programs = appdata
         .join("Microsoft")
         .join("Windows")
@@ -173,11 +181,30 @@ fn windows_shortcut_paths() -> Result<(PathBuf, PathBuf)> {
         .join("Programs");
     let launcher = programs.join("Path of Buttplug 2.lnk");
     let autostart = programs.join("Startup").join("Path of Buttplug 2.lnk");
-    Ok((launcher, autostart))
+    let icon = local_appdata
+        .join("pathofbuttplug2")
+        .join("pathofbuttplug2.ico");
+    Ok((launcher, icon, autostart))
 }
 
 #[cfg(target_os = "windows")]
-fn create_windows_shortcut(lnk_path: &Path, exe_path: &Path, args: &str) -> Result<()> {
+fn write_windows_icon(icon_path: &Path) -> Result<()> {
+    if let Some(parent) = icon_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let rgba = render_app_icon_rgba(256, TrayStatusKind::Ready);
+    let ico = encode_rgba_ico(256, 256, &rgba);
+    fs::write(icon_path, ico)
+        .with_context(|| format!("Failed to write app icon {}", icon_path.display()))
+}
+
+#[cfg(target_os = "windows")]
+fn create_windows_shortcut(
+    lnk_path: &Path,
+    exe_path: &Path,
+    args: &str,
+    icon_path: Option<&Path>,
+) -> Result<()> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
@@ -194,6 +221,14 @@ fn create_windows_shortcut(lnk_path: &Path, exe_path: &Path, args: &str) -> Resu
         .map(|p| escape_ps(&p.to_string_lossy()))
         .unwrap_or_default();
     let escaped_args = escape_ps(args);
+    let icon_stmt = icon_path
+        .map(|p| {
+            format!(
+                "$s.IconLocation = '{},0'; ",
+                escape_ps(&p.to_string_lossy())
+            )
+        })
+        .unwrap_or_default();
 
     let script = format!(
         "$ws = New-Object -ComObject WScript.Shell; \
@@ -201,6 +236,7 @@ fn create_windows_shortcut(lnk_path: &Path, exe_path: &Path, args: &str) -> Resu
          $s.TargetPath = '{target}'; \
          $s.Arguments = '{escaped_args}'; \
          $s.WorkingDirectory = '{workdir}'; \
+         {icon_stmt}\
          $s.Description = 'Path of Buttplug 2 - PoE2 Haptic Bridge'; \
          $s.Save()"
     );
@@ -236,13 +272,13 @@ pub fn desktop_integration_status() -> DesktopIntegrationStatus {
 
     #[cfg(target_os = "windows")]
     {
-        if let Ok((launcher, autostart)) = windows_shortcut_paths() {
+        if let Ok((launcher, icon, autostart)) = windows_shortcut_paths() {
             return DesktopIntegrationStatus {
                 platform: std::env::consts::OS,
                 launcher_installed: launcher.exists(),
                 launcher_path: Some(launcher),
-                icon_installed: false,
-                icon_path: None,
+                icon_installed: icon.exists(),
+                icon_path: Some(icon),
                 autostart_enabled: autostart.exists(),
                 autostart_path: Some(autostart),
                 executable: exe,
@@ -280,15 +316,26 @@ pub fn install_desktop_entry(enable_autostart: bool) -> Result<DesktopIntegratio
                 .arg(apps_dir)
                 .status();
         }
+        if let Some(hicolor_dir) = icon
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+        {
+            let _ = std::process::Command::new("gtk-update-icon-cache")
+                .args(["-f", "-t"])
+                .arg(hicolor_dir)
+                .status();
+        }
         Ok(desktop_integration_status())
     }
 
     #[cfg(target_os = "windows")]
     {
-        let (launcher, autostart) = windows_shortcut_paths()?;
-        create_windows_shortcut(&launcher, &exe, "gui")?;
+        let (launcher, icon, autostart) = windows_shortcut_paths()?;
+        write_windows_icon(&icon)?;
+        create_windows_shortcut(&launcher, &exe, "gui", Some(&icon))?;
         if enable_autostart {
-            create_windows_shortcut(&autostart, &exe, "gui --minimized")?;
+            create_windows_shortcut(&autostart, &exe, "gui --minimized", Some(&icon))?;
         }
         Ok(desktop_integration_status())
     }
@@ -322,8 +369,8 @@ pub fn uninstall_desktop_entry() -> Result<DesktopIntegrationStatus> {
 
     #[cfg(target_os = "windows")]
     {
-        let (launcher, autostart) = windows_shortcut_paths()?;
-        for p in [&launcher, &autostart] {
+        let (launcher, icon, autostart) = windows_shortcut_paths()?;
+        for p in [&launcher, &icon, &autostart] {
             if p.exists() {
                 let _ = fs::remove_file(p);
             }
@@ -357,9 +404,15 @@ pub fn set_autostart(enabled: bool) -> Result<DesktopIntegrationStatus> {
 
     #[cfg(target_os = "windows")]
     {
-        let (_launcher, autostart) = windows_shortcut_paths()?;
+        let (_launcher, icon, autostart) = windows_shortcut_paths()?;
         if enabled {
-            create_windows_shortcut(&autostart, &exe, "gui --minimized")?;
+            let _ = write_windows_icon(&icon);
+            create_windows_shortcut(
+                &autostart,
+                &exe,
+                "gui --minimized",
+                icon.exists().then_some(icon.as_path()),
+            )?;
         } else if autostart.exists() {
             let _ = fs::remove_file(&autostart);
         }

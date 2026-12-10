@@ -243,7 +243,9 @@ echo "Installed $("${INSTALL_DIR}/${APP}" --version) to ${INSTALL_DIR}/${APP}"
 
 if [ "$use_headless" != "1" ] && [ "${PATHOFBUTTPLUG2_NO_DESKTOP_ENTRY:-0}" != "1" ]; then
     if "${INSTALL_DIR}/${APP}" desktop-entry install >/dev/null 2>&1; then
-        echo "Registered desktop app launcher shortcut & icon (Path of Buttplug 2)."
+        echo "Registered desktop app menu entry & icon (Path of Buttplug 2)."
+    else
+        echo "Note: could not register desktop app menu entry (you can retry with: ${APP} desktop-entry install)." >&2
     fi
 fi
 

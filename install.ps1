@@ -146,7 +146,11 @@ try {
     if ($env:PATHOFBUTTPLUG2_NO_DESKTOP_ENTRY -ne "1") {
         try {
             & $ExeDst desktop-entry install | Out-Null
-            Write-Host "Created Start Menu shortcut: Path of Buttplug 2"
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "Created Start Menu shortcut & icon: Path of Buttplug 2"
+            } else {
+                Write-Host "Note: Start Menu shortcut creation exited with code $LASTEXITCODE (retry with: $App desktop-entry install)"
+            }
         } catch {
             Write-Host "Note: Start Menu shortcut creation skipped ($($_.Exception.Message))"
         }
