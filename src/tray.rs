@@ -1008,6 +1008,9 @@ mod tests {
         snap.bridge_error = Some("Bluetooth adapter powered off".into());
         assert_eq!(snap.status_kind(), TrayStatusKind::Error);
         assert!(snap.compact_tooltip().chars().count() <= 120);
+        let body = snap.tooltip_body();
+        assert!(body.contains("Bluetooth adapter powered off"));
+        assert!(body.contains("Safety:"));
     }
 
     #[test]
