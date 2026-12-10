@@ -116,9 +116,9 @@ pub fn desktop_palette(name: &str) -> DesktopPalette {
             pass2: Color32::from_rgb(245, 169, 184), // #F5A9B8
             pass2_fg: Color32::from_rgb(24, 25, 36),
             mix: Color32::from_rgb(87, 137, 181), // #5789B5 multiply overlap
-            ok: Color32::from_rgb(30, 126, 98),
-            warn: Color32::from_rgb(158, 93, 18),
-            err: Color32::from_rgb(194, 46, 68),
+            ok: Color32::from_rgb(18, 108, 82),
+            warn: Color32::from_rgb(136, 74, 8),
+            err: Color32::from_rgb(176, 32, 56),
             err_fg: Color32::from_rgb(250, 252, 255),
         },
         "trans-pride" => DesktopPalette {
@@ -416,7 +416,11 @@ pub fn apply_desktop_theme(ctx: &Context, theme_name: &str) -> DesktopPalette {
     visuals.faint_bg_color = pal.surface;
     visuals.extreme_bg_color = pal.recessed;
     visuals.text_edit_bg_color = Some(pal.recessed);
-    visuals.hyperlink_color = pal.accent;
+    visuals.hyperlink_color = if pal.dark {
+        pal.accent
+    } else {
+        Color32::from_rgb(20, 88, 148)
+    };
     visuals.warn_fg_color = pal.warn;
     visuals.error_fg_color = pal.err;
     visuals.override_text_color = Some(pal.fg);
@@ -753,6 +757,18 @@ pub fn primary_button(text: &str, pal: &DesktopPalette) -> OverprintButton {
     }
 }
 
+/// Primary action button designed to sit directly on top of a colored Pass-1 or Pass-2 header band:
+/// Pass-1 Sky Blue fill with 2px ink border, snapping to solid ink (bg text) on hover so it never
+/// blends into a Pass-2 Pink header band.
+pub fn band_action_button(text: &str, pal: &DesktopPalette) -> OverprintButton {
+    OverprintButton {
+        label: text.to_owned(),
+        kind: OverprintBtnKind::BandPrimary,
+        pal: *pal,
+        min_size: Vec2::new(0.0, 26.0),
+    }
+}
+
 /// Secondary crisp 2px ink-outlined square button on bright stock (snaps to Pass-2 on hover).
 pub fn secondary_button(text: &str, pal: &DesktopPalette) -> OverprintButton {
     OverprintButton {
@@ -786,6 +802,7 @@ pub fn danger_button(text: &str, pal: &DesktopPalette) -> OverprintButton {
 #[derive(Debug, Clone, Copy)]
 enum OverprintBtnKind {
     Primary,
+    BandPrimary,
     Secondary,
     Ghost,
     Danger,
@@ -810,7 +827,9 @@ impl egui::Widget for OverprintButton {
         let pal = self.pal;
         let enabled = ui.is_enabled();
         let font_size = match self.kind {
-            OverprintBtnKind::Primary | OverprintBtnKind::Danger => 12.5,
+            OverprintBtnKind::Primary
+            | OverprintBtnKind::BandPrimary
+            | OverprintBtnKind::Danger => 12.5,
             OverprintBtnKind::Secondary | OverprintBtnKind::Ghost => 12.0,
         };
         let measure_galley = egui::WidgetText::from(text_semibold(&self.label, font_size, pal.fg))
@@ -842,6 +861,15 @@ impl egui::Widget for OverprintButton {
                     } else if hovered {
                         // Press-direct snap from Pass 1 (Sky Blue) -> Pass 2 (Bubblegum Pink)!
                         (pal.pass2, pal.pass2_fg, Stroke::new(2.0, pal.ink))
+                    } else {
+                        (pal.accent, pal.accent_fg, Stroke::new(2.0, pal.ink))
+                    }
+                }
+                OverprintBtnKind::BandPrimary => {
+                    if !enabled {
+                        (pal.recessed, pal.muted, Stroke::new(1.5, pal.rule))
+                    } else if hovered || pressed {
+                        (pal.ink, pal.bg, Stroke::new(2.0, pal.ink))
                     } else {
                         (pal.accent, pal.accent_fg, Stroke::new(2.0, pal.ink))
                     }
@@ -961,32 +989,41 @@ pub fn segmented_bar(ui: &mut Ui, pal: &DesktopPalette, add_contents: impl FnOnc
 
 /// Square press-direct Overprint toggle switch (0px radius, 2px ink border, hard snap).
 pub fn toggle_switch(ui: &mut Ui, on: &mut bool, label: &str, pal: &DesktopPalette) -> Response {
+    let enabled = ui.is_enabled();
     let mut clicked = false;
     let resp = ui
         .horizontal(|ui| {
             let desired = Vec2::new(36.0, 20.0);
-            let (rect, mut sw_resp) = ui.allocate_exact_size(desired, Sense::click());
-            if sw_resp.clicked() {
+            let sense = if enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            };
+            let (rect, mut sw_resp) = ui.allocate_exact_size(desired, sense);
+            if enabled && sw_resp.clicked() {
                 *on = !*on;
                 sw_resp.mark_changed();
                 clicked = true;
             }
             if ui.is_rect_visible(rect) {
-                let track_fill = if *on {
-                    if sw_resp.hovered() {
+                let (track_fill, border_col, thumb_col) = if !enabled {
+                    (pal.recessed, pal.rule, pal.muted.gamma_multiply(0.55))
+                } else if *on {
+                    let fill = if sw_resp.hovered() {
                         pal.pass2
                     } else {
                         pal.accent
-                    }
+                    };
+                    (fill, pal.ink, pal.accent_fg)
                 } else {
-                    pal.recessed
+                    (pal.recessed, pal.ink, pal.muted)
                 };
                 let p = ui.painter();
                 p.rect_filled(rect, CornerRadius::ZERO, track_fill);
                 p.rect_stroke(
                     rect,
                     CornerRadius::ZERO,
-                    Stroke::new(2.0, pal.ink),
+                    Stroke::new(if enabled { 2.0 } else { 1.5 }, border_col),
                     StrokeKind::Inside,
                 );
                 let thumb_size = Vec2::new(12.0, 12.0);
@@ -999,15 +1036,14 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool, label: &str, pal: &DesktopPalet
                     Pos2::new(thumb_x, rect.center().y - thumb_size.y * 0.5),
                     thumb_size,
                 );
-                let thumb_col = if *on { pal.accent_fg } else { pal.muted };
                 p.rect_filled(thumb_rect, CornerRadius::ZERO, thumb_col);
             }
             if !label.is_empty() {
+                let text_col = if enabled { pal.fg } else { pal.muted };
                 let lbl_resp = ui.add(
-                    egui::Label::new(RichText::new(label).size(13.0).color(pal.fg))
-                        .sense(Sense::click()),
+                    egui::Label::new(RichText::new(label).size(13.0).color(text_col)).sense(sense),
                 );
-                if lbl_resp.clicked() {
+                if enabled && lbl_resp.clicked() {
                     *on = !*on;
                     clicked = true;
                 }
@@ -1062,6 +1098,35 @@ pub fn compact_switch(ui: &mut Ui, on: &mut bool, pal: &DesktopPalette) -> Respo
         p.rect_filled(thumb_rect, CornerRadius::ZERO, thumb_col);
     }
     resp
+}
+
+/// Compute sRGB relative luminance per WCAG 2.1.
+pub fn relative_luminance(c: Color32) -> f64 {
+    fn ch(v: u8) -> f64 {
+        let s = v as f64 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+}
+
+/// Choose crisp near-black or crisp cotton-white ink for maximum WCAG contrast over any fill color.
+pub fn contrast_fg_for(bg: Color32) -> Color32 {
+    let dark_ink = Color32::from_rgb(20, 21, 33);
+    let light_ink = Color32::from_rgb(250, 252, 255);
+    let l_bg = relative_luminance(bg);
+    let l_dark = relative_luminance(dark_ink);
+    let l_light = relative_luminance(light_ink);
+    let c_dark = (l_bg.max(l_dark) + 0.05) / (l_bg.min(l_dark) + 0.05);
+    let c_light = (l_bg.max(l_light) + 0.05) / (l_bg.min(l_light) + 0.05);
+    if c_dark >= c_light {
+        dark_ink
+    } else {
+        light_ink
+    }
 }
 
 /// Path of Exile 2 rarity-inspired tier colors (tuned for legibility on Overprint dark & light stock).
@@ -1141,18 +1206,6 @@ mod tests {
     use super::*;
     use crate::theme::THEME_NAMES;
 
-    fn relative_luminance(c: Color32) -> f64 {
-        fn ch(v: u8) -> f64 {
-            let s = v as f64 / 255.0;
-            if s <= 0.03928 {
-                s / 12.92
-            } else {
-                ((s + 0.055) / 1.055).powf(2.4)
-            }
-        }
-        0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
-    }
-
     fn contrast(a: Color32, b: Color32) -> f64 {
         let la = relative_luminance(a);
         let lb = relative_luminance(b);
@@ -1162,13 +1215,34 @@ mod tests {
 
     #[test]
     fn all_desktop_palettes_pass_wcag_aa_contrast() {
+        let tiers = [
+            "trash",
+            "normal",
+            "magic",
+            "rare",
+            "unique",
+            "jackpot",
+            "death",
+            "level_up",
+            "whisper",
+            "area_entered",
+        ];
         for &name in THEME_NAMES {
             let p = desktop_palette(name);
             let pairs = [
                 ("fg/bg", p.fg, p.bg),
                 ("fg/surface", p.fg, p.surface),
+                ("fg/recessed", p.fg, p.recessed),
                 ("muted/bg", p.muted, p.bg),
                 ("muted/surface", p.muted, p.surface),
+                ("muted/recessed", p.muted, p.recessed),
+                ("ok/surface", p.ok, p.surface),
+                ("ok/recessed", p.ok, p.recessed),
+                ("warn/surface", p.warn, p.surface),
+                ("warn/recessed", p.warn, p.recessed),
+                ("err/surface", p.err, p.surface),
+                ("err/recessed", p.err, p.recessed),
+                ("err/chrome_bg", p.err, p.chrome_bg),
                 ("accent_fg/accent", p.accent_fg, p.accent),
                 ("pass2_fg/pass2", p.pass2_fg, p.pass2),
                 ("err_fg/err", p.err_fg, p.err),
@@ -1178,6 +1252,15 @@ mod tests {
                 assert!(
                     ratio >= 4.5,
                     "Desktop palette '{name}' failed WCAG AA on {label}: {ratio:.2}:1"
+                );
+            }
+            for tier in tiers {
+                let bg = tier_color(tier, &p);
+                let fg = contrast_fg_for(bg);
+                let ratio = contrast(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "Desktop palette '{name}' failed WCAG AA on tier badge '{tier}': {ratio:.2}:1"
                 );
             }
         }

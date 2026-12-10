@@ -1,9 +1,9 @@
 use crate::config::{HapticStep, SafetyConfig, TierProfile, default_tiers};
 use crate::gui::state::{DesktopAppState, ToastKind};
 use crate::gui::theme_egui::{
-    DesktopPalette, HeaderPass, bill_panel, compact_switch, ghost_button, hairline, primary_button,
-    secondary_button, segment_button, segmented_bar, text_display, text_semibold, tier_color,
-    toggle_switch,
+    DesktopPalette, HeaderPass, band_action_button, bill_panel, compact_switch, contrast_fg_for,
+    ghost_button, hairline, primary_button, secondary_button, segment_button, segmented_bar,
+    text_display, text_semibold, tier_color, toggle_switch,
 };
 use crate::vibes::{
     MAX_PATTERN_STEPS, VIBRATION_PRESETS, VibrationFeel, matching_preset_index, ordered_tier_keys,
@@ -158,10 +158,13 @@ pub fn render_vibrations(ui: &mut Ui, state: &mut DesktopAppState, pal: &Desktop
                     state.mark_draft_config_change(
                         "Updated global safety settings",
                         slider_dragging,
-                        slider_commit,
+                        slider_drag_stopped,
                     );
+                    if slider_commit && !slider_drag_stopped {
+                        state.request_draft_commit();
+                    }
                 } else if slider_commit && state.pending_save.is_some() {
-                    state.flush_pending_save_now();
+                    state.request_draft_commit();
                 } else if slider_dragging {
                     state.note_draft_drag_active();
                 }
@@ -265,6 +268,7 @@ fn render_tier_list_panel(
                         egui::Color32::TRANSPARENT
                     };
 
+                    let mut row_clicked = false;
                     let row_frame = egui::Frame::new()
                         .fill(row_bg)
                         .corner_radius(CornerRadius::ZERO)
@@ -288,51 +292,111 @@ fn render_tier_list_panel(
                                     );
                                 }
 
-                                // Crisp 8x8 square PoE rarity swatch
-                                let (dot_rect, _) =
-                                    ui.allocate_exact_size(Vec2::new(8.0, 14.0), Sense::hover());
-                                let sq =
-                                    Rect::from_center_size(dot_rect.center(), Vec2::splat(7.0));
-                                ui.painter().rect_filled(
-                                    sq,
-                                    CornerRadius::ZERO,
-                                    if profile.enabled {
-                                        col
-                                    } else {
-                                        pal.muted.gamma_multiply(0.45)
-                                    },
-                                );
-
+                                let play_reserve = 52.0;
+                                let middle_w = (ui.available_width() - play_reserve).max(96.0);
                                 let name_col = if selected || profile.enabled {
                                     pal.fg
                                 } else {
                                     pal.muted
                                 };
 
-                                let play_reserve = 50.0;
-                                let name_max_w = (ui.available_width() - play_reserve).max(60.0);
-                                let lbl = ui
+                                // Whole middle block (swatch + name + strength summary) is clickable to select!
+                                let mid_resp = ui
                                     .allocate_ui_with_layout(
-                                        Vec2::new(name_max_w, 20.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        Vec2::new(middle_w, 36.0),
+                                        egui::Layout::top_down(egui::Align::LEFT),
                                         |ui| {
-                                            ui.add(
-                                                egui::Label::new(text_semibold(
-                                                    &profile.label,
-                                                    12.5,
-                                                    name_col,
-                                                ))
-                                                .truncate()
-                                                .sense(Sense::click()),
-                                            )
+                                            ui.set_min_width(middle_w);
+                                            ui.set_max_width(middle_w);
+                                            ui.spacing_mut().item_spacing.y = 3.0;
+                                            ui.horizontal(|ui| {
+                                                let (dot_rect, dot_resp) = ui.allocate_exact_size(
+                                                    Vec2::new(8.0, 14.0),
+                                                    Sense::click(),
+                                                );
+                                                row_clicked |= dot_resp.clicked();
+                                                let sq = Rect::from_center_size(
+                                                    dot_rect.center(),
+                                                    Vec2::splat(7.0),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    sq,
+                                                    CornerRadius::ZERO,
+                                                    if profile.enabled {
+                                                        col
+                                                    } else {
+                                                        pal.muted.gamma_multiply(0.45)
+                                                    },
+                                                );
+                                                let lbl = ui.add(
+                                                    egui::Label::new(text_semibold(
+                                                        &profile.label,
+                                                        12.5,
+                                                        name_col,
+                                                    ))
+                                                    .truncate()
+                                                    .sense(Sense::click()),
+                                                );
+                                                row_clicked |= lbl.clicked();
+                                            });
+                                            ui.horizontal(|ui| {
+                                                let sub_lbl = ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "{peak_pct}% peak  {}",
+                                                            format_duration_friendly(dur_ms)
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(pal.muted),
+                                                    )
+                                                    .sense(Sense::click()),
+                                                );
+                                                row_clicked |= sub_lbl.clicked();
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        let bar_total = 38.0;
+                                                        let (bar_rect, bar_resp) = ui
+                                                            .allocate_exact_size(
+                                                                Vec2::new(bar_total, 5.0),
+                                                                Sense::click(),
+                                                            );
+                                                        row_clicked |= bar_resp.clicked();
+                                                        let p = ui.painter();
+                                                        p.rect_filled(
+                                                            bar_rect,
+                                                            CornerRadius::ZERO,
+                                                            pal.recessed,
+                                                        );
+                                                        let fill_w = (bar_total
+                                                            * (peak_pct as f32 / 100.0))
+                                                            .clamp(2.0, bar_total);
+                                                        p.rect_filled(
+                                                            Rect::from_min_size(
+                                                                bar_rect.min,
+                                                                Vec2::new(fill_w, 5.0),
+                                                            ),
+                                                            CornerRadius::ZERO,
+                                                            if profile.enabled {
+                                                                col
+                                                            } else {
+                                                                pal.muted.gamma_multiply(0.4)
+                                                            },
+                                                        );
+                                                    },
+                                                );
+                                            });
                                         },
                                     )
-                                    .inner;
-                                if lbl.clicked() && state.selected_tier != *key {
-                                    state.flush_pending_save_now();
-                                    state.selected_tier = key.clone();
-                                    state.sync_selected_tier_label();
-                                }
+                                    .response;
+                                let body_click = ui.interact(
+                                    mid_resp.rect,
+                                    ui.scope_id().with(("tier_row_select", key)),
+                                    Sense::click(),
+                                );
+                                row_clicked |= body_click.clicked();
 
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -356,46 +420,12 @@ fn render_tier_list_panel(
                                     },
                                 );
                             });
-                            // Plain human-readable strength & length summary
-                            ui.add_space(2.0);
-                            ui.horizontal(|ui| {
-                                ui.add_space(36.0);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{peak_pct}% peak  {}",
-                                        format_duration_friendly(dur_ms)
-                                    ))
-                                    .size(11.0)
-                                    .color(pal.muted),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let bar_total = 44.0;
-                                        let (bar_rect, _) = ui.allocate_exact_size(
-                                            Vec2::new(bar_total, 5.0),
-                                            Sense::hover(),
-                                        );
-                                        let p = ui.painter();
-                                        p.rect_filled(bar_rect, CornerRadius::ZERO, pal.recessed);
-                                        let fill_w = (bar_total * (peak_pct as f32 / 100.0))
-                                            .clamp(2.0, bar_total);
-                                        p.rect_filled(
-                                            Rect::from_min_size(
-                                                bar_rect.min,
-                                                Vec2::new(fill_w, 5.0),
-                                            ),
-                                            CornerRadius::ZERO,
-                                            if profile.enabled {
-                                                col
-                                            } else {
-                                                pal.muted.gamma_multiply(0.4)
-                                            },
-                                        );
-                                    },
-                                );
-                            });
                         });
+                    if row_clicked && state.selected_tier != *key {
+                        state.flush_pending_save_now();
+                        state.selected_tier = key.clone();
+                        state.sync_selected_tier_label();
+                    }
 
                     // Bold 4px Pass-2 Pink left accent bar on selected row
                     if selected {
@@ -524,7 +554,7 @@ fn render_tier_editor_panel(
                 ui.label(text_display(&header_title, 14.5, band_fg));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add(primary_button("Test now", pal).min_size(Vec2::new(0.0, 26.0)))
+                        .add(band_action_button("Test now", pal).min_size(Vec2::new(0.0, 26.0)))
                         .clicked()
                     {
                         state.flush_pending_save_now();
@@ -641,7 +671,7 @@ fn render_tier_editor_panel(
             let mut swap_pair: Option<(usize, usize)> = None;
             let mut dup_idx: Option<usize> = None;
 
-            let single_row_steps = inner_w >= 620.0;
+            let single_row_steps = inner_w >= 655.0;
             for (idx, step) in profile.steps.iter_mut().enumerate() {
                 if idx > 0 {
                     hairline(ui, pal);
@@ -727,12 +757,7 @@ fn render_tier_editor_panel(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.spacing_mut().slider_width = 96.0;
-                        ui.label(
-                            RichText::new(format!("#{}", idx + 1))
-                                .monospace()
-                                .size(12.0)
-                                .color(tcol),
-                        );
+                        paint_step_index_badge(ui, idx + 1, tcol, pal);
                         ui.label(RichText::new("Power:").size(12.0).color(pal.muted));
                         let r_pwr = ui.add(egui::Slider::new(&mut pct, 0..=100).suffix("%"));
                         if r_pwr.changed() {
@@ -754,12 +779,7 @@ fn render_tier_editor_panel(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.spacing_mut().slider_width = 110.0;
-                        ui.label(
-                            RichText::new(format!("#{}", idx + 1))
-                                .monospace()
-                                .size(12.0)
-                                .color(tcol),
-                        );
+                        paint_step_index_badge(ui, idx + 1, tcol, pal);
                         ui.label(RichText::new("Power:").size(12.0).color(pal.muted));
                         let r_pwr = ui.add(egui::Slider::new(&mut pct, 0..=100).suffix("%"));
                         if r_pwr.changed() {
@@ -773,7 +793,7 @@ fn render_tier_editor_panel(
                     });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.add_space(24.0);
+                        ui.add_space(32.0);
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let (c, d, s, l) = render_hold_pause(ui, step);
                         draft_changed |= c;
@@ -894,15 +914,47 @@ fn render_tier_editor_panel(
                 state.mark_draft_config_change(
                     "Saved vibration pattern",
                     draft_dragging,
-                    draft_commit,
+                    draft_drag_stopped,
                 );
+                if draft_commit && !draft_drag_stopped {
+                    state.request_draft_commit();
+                }
             } else if draft_commit && state.pending_save.is_some() {
-                state.flush_pending_save_now();
+                state.request_draft_commit();
             } else if draft_dragging {
                 state.note_draft_drag_active();
             }
         },
     );
+}
+
+fn paint_step_index_badge(
+    ui: &mut Ui,
+    index: usize,
+    tier_col: egui::Color32,
+    pal: &DesktopPalette,
+) {
+    let fg = contrast_fg_for(tier_col);
+    let label = format!("#{index}");
+    let desired = Vec2::new(26.0, 20.0);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::ZERO, tier_col);
+        p.rect_stroke(
+            rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.0, pal.ink),
+            StrokeKind::Inside,
+        );
+        p.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::monospace(10.5),
+            fg,
+        );
+    }
 }
 
 fn compact_step_btn(label: &str, pal: &DesktopPalette) -> egui::Button<'static> {
@@ -975,7 +1027,7 @@ fn paint_pattern_waveform(
 
         if bar_w >= 22.0 {
             let (label_y, label_col) = if eff_h >= 20.0 {
-                (inner.bottom() - 9.0, pal.accent_fg)
+                (inner.bottom() - 9.0, contrast_fg_for(tier_col))
             } else {
                 ((eff_rect.top() - 8.0).max(inner.top() + 8.0), pal.muted)
             };
@@ -1005,14 +1057,18 @@ fn paint_pattern_waveform(
         Stroke::new(2.0, pal.err),
     );
     let cap_label = format!("Cap {}%", (max_cap * 100.0).round() as u32);
+    let cap_galley =
+        ui.painter()
+            .layout_no_wrap(cap_label.clone(), egui::FontId::monospace(10.0), pal.err);
+    let tag_w = (cap_galley.size().x + 12.0).max(58.0);
     let tag_pos_y = if cap_y > inner.top() + 18.0 {
         cap_y - 11.0
     } else {
         cap_y + 11.0
     };
     let tag_rect = Rect::from_min_size(
-        Pos2::new(inner.right() - 62.0, tag_pos_y - 8.0),
-        Vec2::new(62.0, 16.0),
+        Pos2::new(inner.right() - tag_w, tag_pos_y - 8.0),
+        Vec2::new(tag_w, 16.0),
     );
     painter.rect_filled(tag_rect, CornerRadius::ZERO, pal.surface);
     painter.rect_stroke(
@@ -1021,11 +1077,9 @@ fn paint_pattern_waveform(
         Stroke::new(1.0, pal.err),
         StrokeKind::Inside,
     );
-    painter.text(
-        tag_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        cap_label,
-        egui::FontId::monospace(10.0),
+    painter.galley(
+        tag_rect.center() - cap_galley.size() * 0.5,
+        cap_galley,
         pal.err,
     );
 }

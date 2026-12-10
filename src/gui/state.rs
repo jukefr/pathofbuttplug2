@@ -394,6 +394,7 @@ pub struct DesktopAppState {
     config_apply: ConfigApplyCoordinator,
     pub pending_save: Option<PendingConfigSave>,
     pub draft_drag_this_frame: bool,
+    pub draft_commit_requested_this_frame: bool,
     pub color_picker_dragging: bool,
 
     // Updater
@@ -570,6 +571,7 @@ impl DesktopAppState {
             config_apply,
             pending_save: None,
             draft_drag_this_frame: false,
+            draft_commit_requested_this_frame: false,
             color_picker_dragging: false,
 
             update_checking: false,
@@ -653,6 +655,11 @@ impl DesktopAppState {
 
     pub fn begin_draft_frame(&mut self) {
         self.draft_drag_this_frame = false;
+        self.draft_commit_requested_this_frame = false;
+    }
+
+    pub fn request_draft_commit(&mut self) {
+        self.draft_commit_requested_this_frame = true;
     }
 
     pub fn note_draft_drag_active(&mut self) {
@@ -696,6 +703,13 @@ impl DesktopAppState {
         if let Some(ref mut pending) = self.pending_save {
             pending.active_drag = drag_still_active;
         }
+        if !drag_still_active
+            && self.draft_commit_requested_this_frame
+            && self.pending_save.is_some()
+        {
+            self.flush_pending_save_now();
+            return None;
+        }
         self.maybe_flush_pending_save()
     }
 
@@ -724,6 +738,7 @@ impl DesktopAppState {
 
     pub fn flush_pending_save_now(&mut self) {
         self.color_picker_dragging = false;
+        self.draft_commit_requested_this_frame = false;
         if let Some(pending) = self.pending_save.take() {
             let next = self.config.clone();
             self.save_and_apply_config(next, &pending.message);
@@ -1089,6 +1104,7 @@ impl DesktopAppState {
         }
 
         self.pending_save = None;
+        self.draft_commit_requested_this_frame = false;
         self.color_picker_dragging = false;
         self.sync_inputs_from_config(&next);
         self.config = next;

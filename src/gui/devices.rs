@@ -66,21 +66,38 @@ pub fn render_devices(ui: &mut Ui, state: &mut DesktopAppState, pal: &DesktopPal
                 });
             }
 
-            ui.add_space(10.0);
+            let has_toy = !state.bridge_status.device_details.is_empty();
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                let scan_clicked = if state.bridge_status.scanning {
-                    ui.add(secondary_button("Stop searching", pal)).clicked()
+                if has_toy {
+                    if ui.add(primary_button("Test vibration", pal)).clicked() {
+                        state.send_test_pulse_async();
+                    }
+                    let scan_txt = if state.bridge_status.scanning {
+                        "Stop searching"
+                    } else {
+                        "Find my toy"
+                    };
+                    if ui.add(secondary_button(scan_txt, pal)).clicked() {
+                        state.toggle_scan_async();
+                    }
                 } else {
-                    ui.add(primary_button("Find my toy", pal)).clicked()
-                };
-                if scan_clicked {
-                    state.toggle_scan_async();
+                    let scan_clicked = if state.bridge_status.scanning {
+                        ui.add(secondary_button("Stop searching", pal)).clicked()
+                    } else {
+                        ui.add(primary_button("Find my toy", pal)).clicked()
+                    };
+                    if scan_clicked {
+                        state.toggle_scan_async();
+                    }
+                    if ui.add(secondary_button("Test vibration", pal)).clicked() {
+                        state.send_test_pulse_async();
+                    }
                 }
-                if ui.add(secondary_button("Test vibration", pal)).clicked() {
-                    state.send_test_pulse_async();
-                }
-                if ui.add(ghost_button("Reconnect", pal)).clicked() {
+                if (!state.bridge_status.connected || state.bridge_status.last_error.is_some())
+                    && ui.add(ghost_button("Reconnect", pal)).clicked()
+                {
                     state.connect_bridge_async();
                 }
             });
@@ -107,15 +124,17 @@ pub fn render_devices(ui: &mut Ui, state: &mut DesktopAppState, pal: &DesktopPal
                         .size(12.5)
                         .color(pal.muted),
                     );
-                    if state.config.server_mode == ServerMode::Embedded {
+                    if state.config.server_mode == ServerMode::Embedded
+                        && !state.config.embedded.simulated_device
+                    {
                         ui.add_space(6.0);
-                        let mut sim = state.config.embedded.simulated_device;
-                        if toggle_switch(ui, &mut sim, "Use Practice Toy (simulated)", pal)
-                            .changed()
+                        if ui
+                            .add(secondary_button("Turn on Practice Toy", pal))
+                            .clicked()
                         {
                             let mut next = state.config.clone();
-                            next.embedded.simulated_device = sim;
-                            state.save_and_apply_config(next, "Updated practice toy setting");
+                            next.embedded.simulated_device = true;
+                            state.save_and_apply_config(next, "Practice Toy enabled");
                         }
                     }
                 });
@@ -286,6 +305,9 @@ pub fn render_devices(ui: &mut Ui, state: &mut DesktopAppState, pal: &DesktopPal
                         let trimmed = state.manual_device_input.trim();
                         next.device_name = (!trimmed.is_empty()).then(|| trimmed.to_string());
                         state.save_and_apply_config(next, "Saved preferred toy filter");
+                    }
+                    if ui.add(ghost_button("Reconnect", pal)).clicked() {
+                        state.connect_bridge_async();
                     }
                     if ui.add(ghost_button("Disconnect", pal)).clicked() {
                         state.disconnect_bridge_async();

@@ -2,8 +2,9 @@ use crate::config::{SoundMode, default_screen_color};
 use crate::gui::state::{DesktopAppState, FilePickTarget, ToastKind};
 use crate::gui::theme_egui::{
     DesktopPalette, HeaderPass, KOFI_URL, bill_panel, desktop_palette, ghost_button, hairline,
-    human_theme_name, open_external_url, primary_button, recessed_well, secondary_button,
-    segment_button, segmented_bar, status_indicator, text_display, text_semibold, toggle_switch,
+    human_theme_name, human_tier_name, open_external_url, primary_button, recessed_well,
+    secondary_button, segment_button, segmented_bar, status_indicator, text_display, text_semibold,
+    toggle_switch,
 };
 use crate::theme::THEME_NAMES;
 use crate::vibes::ordered_tier_keys;
@@ -271,26 +272,38 @@ pub fn render_settings(ui: &mut Ui, state: &mut DesktopAppState, pal: &DesktopPa
             hairline(ui, pal);
             ui.add_space(10.0);
 
-            // Plain-English character events
+            // Plain-English character events (clear master -> indented child triggers)
             let mut lw = state.config.log_watcher.clone();
             let mut lw_changed = false;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 16.0;
-                if toggle_switch(ui, &mut lw.enabled, "Character events", pal).changed() {
-                    lw_changed = true;
-                }
-                if toggle_switch(ui, &mut lw.on_death, "Death", pal).changed() {
-                    lw_changed = true;
-                }
-                if toggle_switch(ui, &mut lw.on_level_up, "Level up", pal).changed() {
-                    lw_changed = true;
-                }
-                if toggle_switch(ui, &mut lw.on_whisper, "Whisper", pal).changed() {
-                    lw_changed = true;
-                }
-                if toggle_switch(ui, &mut lw.on_area_entered, "New area", pal).changed() {
-                    lw_changed = true;
-                }
+            if toggle_switch(
+                ui,
+                &mut lw.enabled,
+                "Character events (react to deaths, level ups, whispers & new areas)",
+                pal,
+            )
+            .changed()
+            {
+                lw_changed = true;
+            }
+            ui.add_space(4.0);
+            ui.indent("settings_char_events_indent", |ui| {
+                ui.add_enabled_ui(lw.enabled, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 16.0;
+                        if toggle_switch(ui, &mut lw.on_death, "Death", pal).changed() {
+                            lw_changed = true;
+                        }
+                        if toggle_switch(ui, &mut lw.on_level_up, "Level up", pal).changed() {
+                            lw_changed = true;
+                        }
+                        if toggle_switch(ui, &mut lw.on_whisper, "Whisper", pal).changed() {
+                            lw_changed = true;
+                        }
+                        if toggle_switch(ui, &mut lw.on_area_entered, "New area", pal).changed() {
+                            lw_changed = true;
+                        }
+                    });
+                });
             });
             if lw_changed {
                 let mut next = state.config.clone();
@@ -353,7 +366,11 @@ pub fn render_settings(ui: &mut Ui, state: &mut DesktopAppState, pal: &DesktopPa
                     };
                     let mut changed = false;
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(format!("{key:<8}")).monospace().strong());
+                        ui.label(text_semibold(
+                            format!("{:<10}", human_tier_name(key)),
+                            12.0,
+                            pal.fg,
+                        ));
                         ui.label("Border:");
                         if ui.color_edit_button_srgb(&mut rule.border_rgb).changed() {
                             changed = true;
@@ -465,13 +482,18 @@ pub fn render_settings(ui: &mut Ui, state: &mut DesktopAppState, pal: &DesktopPa
                     if let Some(prof) = state.config.tiers.get_mut(&key) {
                         prof.screen_color = Some(rule);
                     }
+                    let immediate_color_commit =
+                        color_drag_stopped || (picker_changed && !color_dragging && color_commit);
                     state.mark_draft_config_change(
                         format!("Updated '{key}' screen RGB rule"),
                         color_dragging,
-                        color_commit,
+                        immediate_color_commit,
                     );
+                    if color_commit && !immediate_color_commit {
+                        state.request_draft_commit();
+                    }
                 } else if color_commit && state.pending_save.is_some() {
-                    state.flush_pending_save_now();
+                    state.request_draft_commit();
                 } else if color_dragging {
                     state.note_draft_drag_active();
                 }
@@ -523,6 +545,7 @@ pub fn render_settings(ui: &mut Ui, state: &mut DesktopAppState, pal: &DesktopPa
                 if ui
                     .add(ghost_button("Support on Ko-fi", pal).min_size(Vec2::new(0.0, 24.0)))
                     .on_hover_text("Open https://ko-fi.com/cmoswipe in your browser")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
                     open_external_url(KOFI_URL);
@@ -703,10 +726,13 @@ pub fn render_settings(ui: &mut Ui, state: &mut DesktopAppState, pal: &DesktopPa
                     state.mark_draft_config_change(
                         "Updated advanced detection tuning",
                         dsp_dragging,
-                        dsp_commit,
+                        dsp_drag_stopped,
                     );
+                    if dsp_commit && !dsp_drag_stopped {
+                        state.request_draft_commit();
+                    }
                 } else if dsp_commit && state.pending_save.is_some() {
-                    state.flush_pending_save_now();
+                    state.request_draft_commit();
                 } else if dsp_dragging {
                     state.note_draft_drag_active();
                 }
@@ -848,13 +874,21 @@ fn theme_swatch_card(
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let border = if active {
-            Stroke::new(2.5, pal.accent)
+            Stroke::new(2.5, pal.ink)
         } else if resp.hovered() {
             Stroke::new(2.0, pal.pass2)
         } else {
-            Stroke::new(1.5, pal.ink.gamma_multiply(0.7))
+            Stroke::new(1.5, pal.ink.gamma_multiply(0.65))
         };
         p.rect_filled(rect, CornerRadius::ZERO, preview.surface);
+        if active {
+            // Bold 4px Pass-1 top active bar inside the border — unmistakably visible on both light & dark stocks
+            let top_bar = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 2.0, rect.top() + 2.0),
+                egui::pos2(rect.right() - 2.0, rect.top() + 6.0),
+            );
+            p.rect_filled(top_bar, CornerRadius::ZERO, pal.accent);
+        }
         p.rect_stroke(rect, CornerRadius::ZERO, border, StrokeKind::Inside);
 
         let stripe_h = 14.0;

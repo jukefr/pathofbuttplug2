@@ -51,6 +51,18 @@ fn friendly_action_label(action: WizardFilterAction) -> &'static str {
     }
 }
 
+fn sync_wizard_dir_from_input(state: &mut DesktopAppState) {
+    let trimmed = state.wizard_dir_input.trim();
+    if !trimmed.is_empty() {
+        let p = expand_tilde_path(trimmed);
+        if p != state.wizard_plan.target_filter_dir {
+            state.wizard_plan.target_filter_dir = p;
+            state.wizard_plan.uses_staging_fallback = false;
+            state.wizard_plan.refresh_existing_filters();
+        }
+    }
+}
+
 pub fn render_filter_studio(ui: &mut Ui, state: &mut DesktopAppState, pal: &DesktopPalette) {
     // Panel 1 (Hero): Guided PoE2 Setup Wizard (Pass-1 Sky Blue header + crossing Overprint plates)
     bill_panel(
@@ -98,6 +110,9 @@ pub fn render_filter_studio(ui: &mut Ui, state: &mut DesktopAppState, pal: &Desk
                         .add(segment_button(label, state.wizard_step == idx, pal))
                         .clicked()
                     {
+                        if state.wizard_step == 1 && idx != 1 {
+                            sync_wizard_dir_from_input(state);
+                        }
                         state.wizard_step = idx;
                     }
                 }
@@ -120,11 +135,17 @@ pub fn render_filter_studio(ui: &mut Ui, state: &mut DesktopAppState, pal: &Desk
 
             ui.horizontal(|ui| {
                 if state.wizard_step > 0 && ui.add(secondary_button("Back", pal)).clicked() {
+                    if state.wizard_step == 1 {
+                        sync_wizard_dir_from_input(state);
+                    }
                     state.wizard_step -= 1;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if state.wizard_step < 3 {
                         if ui.add(primary_button("Next step", pal)).clicked() {
+                            if state.wizard_step == 1 {
+                                sync_wizard_dir_from_input(state);
+                            }
                             state.wizard_step += 1;
                         }
                     } else {
@@ -446,10 +467,14 @@ pub fn render_filter_studio(ui: &mut Ui, state: &mut DesktopAppState, pal: &Desk
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Tier:");
                         egui::ComboBox::from_id_salt("embed_tier_combo")
-                            .selected_text(&state.embed_tier)
+                            .selected_text(human_tier_name(&state.embed_tier))
                             .show_ui(ui, |ui| {
                                 for t in ["trash", "normal", "magic", "rare", "unique", "jackpot"] {
-                                    ui.selectable_value(&mut state.embed_tier, t.to_string(), t);
+                                    ui.selectable_value(
+                                        &mut state.embed_tier,
+                                        t.to_string(),
+                                        human_tier_name(t),
+                                    );
                                 }
                             });
                         ui.label("Band:");
@@ -604,7 +629,8 @@ fn render_wizard_step_detection(ui: &mut Ui, state: &mut DesktopAppState, pal: &
             egui::Color32::TRANSPARENT
         };
         let (title, desc) = friendly_detection_copy(choice);
-        egui::Frame::new()
+        let mut picked = false;
+        let card_resp = egui::Frame::new()
             .fill(fill)
             .corner_radius(CornerRadius::ZERO)
             .inner_margin(egui::Margin::symmetric(10, 8))
@@ -614,11 +640,28 @@ fn render_wizard_step_detection(ui: &mut Ui, state: &mut DesktopAppState, pal: &
                     .radio(selected, text_semibold(title, 13.5, pal.fg))
                     .clicked()
                 {
-                    state.wizard_plan.detection = choice;
-                    state.wizard_plan.ensure_valid_filter_action();
+                    picked = true;
                 }
-                ui.label(RichText::new(desc).size(12.0).color(pal.muted));
-            });
+                if ui
+                    .add(
+                        egui::Label::new(RichText::new(desc).size(12.0).color(pal.muted))
+                            .sense(egui::Sense::click()),
+                    )
+                    .clicked()
+                {
+                    picked = true;
+                }
+            })
+            .response;
+        let row_click = ui.interact(
+            card_resp.rect,
+            ui.scope_id().with(("wiz_detect_choice", idx)),
+            egui::Sense::click(),
+        );
+        if picked || row_click.clicked() {
+            state.wizard_plan.detection = choice;
+            state.wizard_plan.ensure_valid_filter_action();
+        }
     }
 
     ui.add_space(10.0);
@@ -640,10 +683,7 @@ fn render_wizard_step_filter(ui: &mut Ui, state: &mut DesktopAppState, pal: &Des
             .add(egui::TextEdit::singleline(&mut state.wizard_dir_input).desired_width(330.0))
             .lost_focus()
         {
-            let p = expand_tilde_path(&state.wizard_dir_input);
-            state.wizard_plan.target_filter_dir = p;
-            state.wizard_plan.uses_staging_fallback = false;
-            state.wizard_plan.refresh_existing_filters();
+            sync_wizard_dir_from_input(state);
         }
         if ui.add(ghost_button("Browse...", pal)).clicked() {
             state.spawn_file_picker(FilePickTarget::WizardFilterDir);

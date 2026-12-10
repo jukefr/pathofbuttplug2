@@ -85,7 +85,7 @@ pub fn render_dashboard(ui: &mut Ui, state: &mut DesktopAppState, pal: &DesktopP
         render_strength_and_triggers_panel(ui, state, pal);
     }
 
-    ui.add_space(16.0);
+    ui.add_space(12.0);
 
     // Try a Drop card (quiet 4px Sky Blue top strip)
     bill_panel(
@@ -109,10 +109,21 @@ pub fn render_dashboard(ui: &mut Ui, state: &mut DesktopAppState, pal: &DesktopP
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(7.0, 7.0);
                 let keys = ordered_tier_keys(&state.config);
+                let lw = &state.config.log_watcher;
                 let mut shown = 0usize;
                 for tier in &keys {
                     if let Some(prof) = state.config.tiers.get(tier) {
                         if !prof.enabled {
+                            continue;
+                        }
+                        let log_event_active = match tier.as_str() {
+                            "death" => lw.enabled && lw.on_death,
+                            "level_up" => lw.enabled && lw.on_level_up,
+                            "whisper" => lw.enabled && lw.on_whisper,
+                            "area_entered" => lw.enabled && lw.on_area_entered,
+                            _ => true,
+                        };
+                        if !log_event_active {
                             continue;
                         }
                         let display = human_tier_name(tier);
@@ -139,7 +150,7 @@ pub fn render_dashboard(ui: &mut Ui, state: &mut DesktopAppState, pal: &DesktopP
         },
     );
 
-    ui.add_space(14.0);
+    ui.add_space(12.0);
 
     // Recent Drops card (quiet 4px Pink top strip; filters tucked behind a 1-click toggle)
     bill_panel(
@@ -244,55 +255,56 @@ pub fn render_dashboard(ui: &mut Ui, state: &mut DesktopAppState, pal: &DesktopP
                     );
                 });
             } else {
-                egui::ScrollArea::vertical()
-                    .id_salt("dashboard_events_scroll")
-                    .max_height(240.0)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for (idx, entry) in filtered.iter().enumerate() {
-                            if idx > 0 {
-                                hairline(ui, pal);
-                            }
-                            let ts = entry.timestamp.format("%H:%M:%S").to_string();
-                            let tcol = tier_color(&entry.tier, pal);
-                            let tier_label = human_tier_name(&entry.tier);
-                            ui.add_space(5.0);
-                            let row_resp = ui.horizontal(|ui| {
-                                ui.label(RichText::new(ts).monospace().size(11.5).color(pal.muted));
-                                ui.add_space(4.0);
-                                soft_tag(ui, &tier_label, tcol, pal);
-                                ui.add_space(4.0);
-                                ui.label(text_semibold(&entry.label, 12.5, pal.fg));
+                const MAX_VISIBLE_DROPS: usize = 25;
+                let total_filtered = filtered.len();
+                for (idx, entry) in filtered.iter().take(MAX_VISIBLE_DROPS).enumerate() {
+                    if idx > 0 {
+                        hairline(ui, pal);
+                    }
+                    let ts = entry.timestamp.format("%H:%M:%S").to_string();
+                    let tcol = tier_color(&entry.tier, pal);
+                    let tier_label = human_tier_name(&entry.tier);
+                    ui.add_space(2.0);
+                    let row_resp = ui.horizontal(|ui| {
+                        ui.label(RichText::new(ts).monospace().size(11.5).color(pal.muted));
+                        ui.add_space(4.0);
+                        soft_tag(ui, &tier_label, tcol, pal);
+                        ui.add_space(4.0);
+                        ui.label(text_semibold(&entry.label, 12.5, pal.fg));
 
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if entry.accepted {
-                                            let (status, dot_col) = if entry.preempted {
-                                                ("Upgraded", pal.pass2)
-                                            } else {
-                                                ("Vibrated", pal.ok)
-                                            };
-                                            status_indicator(ui, status, dot_col, pal);
-                                        } else {
-                                            let reason =
-                                                entry.reason.as_deref().unwrap_or("Skipped");
-                                            ui.label(
-                                                RichText::new(reason).size(12.0).color(pal.warn),
-                                            );
-                                        }
-                                    },
-                                );
-                            });
-                            let detail = if let Some(conf) = entry.confidence {
-                                format!("Detected via {} (signal {:.1}x)", entry.source, conf)
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if entry.accepted {
+                                let (status, dot_col) = if entry.preempted {
+                                    ("Upgraded", pal.pass2)
+                                } else {
+                                    ("Vibrated", pal.ok)
+                                };
+                                status_indicator(ui, status, dot_col, pal);
                             } else {
-                                format!("Source: {}", entry.source)
-                            };
-                            row_resp.response.on_hover_text(detail);
-                            ui.add_space(5.0);
-                        }
+                                let reason = entry.reason.as_deref().unwrap_or("Skipped");
+                                ui.label(RichText::new(reason).size(12.0).color(pal.warn));
+                            }
+                        });
                     });
+                    let detail = if let Some(conf) = entry.confidence {
+                        format!("Detected via {} (signal {:.1}x)", entry.source, conf)
+                    } else {
+                        format!("Source: {}", entry.source)
+                    };
+                    row_resp.response.on_hover_text(detail);
+                    ui.add_space(2.0);
+                }
+                if total_filtered > MAX_VISIBLE_DROPS {
+                    hairline(ui, pal);
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Showing latest {MAX_VISIBLE_DROPS} of {total_filtered} drops — use Filter to search older drops."
+                        ))
+                        .size(11.5)
+                        .color(pal.muted),
+                    );
+                }
             }
         },
     );
@@ -337,8 +349,7 @@ fn render_toy_hero_panel(ui: &mut Ui, state: &mut DesktopAppState, pal: &Desktop
                 .device_name
                 .as_deref()
                 .unwrap_or("No toy connected yet");
-            ui.label(text_display(active_name.to_uppercase(), 18.0, pal.fg));
-            ui.add_space(2.0);
+            ui.label(text_display(active_name.to_uppercase(), 17.5, pal.fg));
 
             let is_simulated = active_name.to_lowercase().contains("simulated");
             let friendly_status = if is_simulated {
@@ -353,11 +364,10 @@ fn render_toy_hero_panel(ui: &mut Ui, state: &mut DesktopAppState, pal: &Desktop
             ui.label(RichText::new(friendly_status).size(12.5).color(pal.muted));
 
             if let Some(ref err) = state.bridge_status.last_error {
-                ui.add_space(4.0);
                 ui.label(RichText::new(err).size(12.0).color(pal.err));
             }
 
-            ui.add_space(10.0);
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                 if has_toy {
@@ -387,9 +397,9 @@ fn render_toy_hero_panel(ui: &mut Ui, state: &mut DesktopAppState, pal: &Desktop
                 }
             });
 
-            ui.add_space(10.0);
+            ui.add_space(2.0);
             hairline(ui, pal);
-            ui.add_space(10.0);
+            ui.add_space(2.0);
 
             // Clean live game audio activity bar (technical SNR/Hz tucked into hover tooltip)
             let hearing_drop = state.telemetry.peak_snr >= state.config.audio.min_snr_ratio;
@@ -428,7 +438,6 @@ fn render_toy_hero_panel(ui: &mut Ui, state: &mut DesktopAppState, pal: &Desktop
                     .on_hover_text(&tech_tip);
                 });
             });
-            ui.add_space(5.0);
             paint_audio_meter(ui, state, pal, &tech_tip);
         },
     );
@@ -464,7 +473,6 @@ fn render_strength_and_triggers_panel(
                     .size(12.5)
                     .color(pal.muted),
             );
-            ui.add_space(4.0);
             let cur_feel = VibrationFeel::detect(&state.config.safety);
             segmented_bar(ui, pal, |ui| {
                 for feel in [
@@ -486,7 +494,6 @@ fn render_strength_and_triggers_panel(
                 }
             });
 
-            ui.add_space(6.0);
             let cap_pct = (state.config.safety.max_intensity * 100.0).round() as u32;
             let drops = state.service_state.accepted_events;
             let drops_word = if drops == 1 { "drop" } else { "drops" };
@@ -498,9 +505,9 @@ fn render_strength_and_triggers_panel(
                 .color(pal.muted),
             );
 
-            ui.add_space(6.0);
+            ui.add_space(2.0);
             hairline(ui, pal);
-            ui.add_space(6.0);
+            ui.add_space(2.0);
 
             // Plain-English game triggers
             ui.horizontal(|ui| {
@@ -526,7 +533,6 @@ fn render_strength_and_triggers_panel(
                 ui.label(RichText::new(err).size(11.5).color(pal.err));
             }
 
-            ui.add_space(4.0);
             let mut log_on = state.config.log_watcher.enabled;
             if toggle_switch(
                 ui,
@@ -541,7 +547,6 @@ fn render_strength_and_triggers_panel(
                 state.save_and_apply_config(next, "Updated character event triggers");
             }
 
-            ui.add_space(2.0);
             let mut screen_on = state.config.screen.enabled;
             if toggle_switch(
                 ui,
@@ -634,7 +639,7 @@ fn tier_preview_chip(
 }
 
 fn paint_audio_meter(ui: &mut Ui, state: &DesktopAppState, pal: &DesktopPalette, tooltip: &str) {
-    let desired = Vec2::new(ui.available_width().max(180.0), 48.0);
+    let desired = Vec2::new(ui.available_width().max(180.0), 56.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
     resp.on_hover_text(tooltip);
     let painter = ui.painter_at(rect);

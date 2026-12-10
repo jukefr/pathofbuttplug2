@@ -992,24 +992,26 @@ fn render_desktop_shell(
                         );
                         let c = tog_rect.center();
                         if pal.dark {
-                            // Crisp geometric sun square + 4 cardinal ticks -> switch to cotton-white light stock
+                            // Crisp geometric sun square + 4 cardinal ray bars -> switch to Light theme
                             p.rect_filled(
                                 egui::Rect::from_center_size(c, Vec2::splat(7.0)),
                                 CornerRadius::ZERO,
                                 fg,
                             );
-                            for (dx, dy) in [(0.0, -7.5), (0.0, 7.5), (-7.5, 0.0), (7.5, 0.0)] {
+                            for (dx, dy, sz) in [
+                                (0.0, -7.5, Vec2::new(2.0, 3.6)),
+                                (0.0, 7.5, Vec2::new(2.0, 3.6)),
+                                (-7.5, 0.0, Vec2::new(3.6, 2.0)),
+                                (7.5, 0.0, Vec2::new(3.6, 2.0)),
+                            ] {
                                 p.rect_filled(
-                                    egui::Rect::from_center_size(
-                                        c + Vec2::new(dx, dy),
-                                        Vec2::splat(2.4),
-                                    ),
+                                    egui::Rect::from_center_size(c + Vec2::new(dx, dy), sz),
                                     CornerRadius::ZERO,
                                     fg,
                                 );
                             }
                         } else {
-                            // Crisp split dark-stock square -> switch to midnight-stock dark
+                            // Crisp split dark-stock square -> switch to Dark theme
                             let box_r = egui::Rect::from_center_size(c, Vec2::splat(11.0));
                             p.rect_stroke(
                                 box_r,
@@ -1026,10 +1028,11 @@ fn render_desktop_shell(
                     }
                     if tog_resp
                         .on_hover_text(if pal.dark {
-                            "Switch to Overprint cotton-white light stock"
+                            "Switch to Light theme (Overprint Light)"
                         } else {
-                            "Switch to Overprint midnight dark stock"
+                            "Switch to Dark theme (Overprint Dark)"
                         })
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
                         let mut next = state.config.clone();
@@ -1039,9 +1042,9 @@ fn render_desktop_shell(
                             "adaptive".to_string()
                         };
                         let msg = if pal.dark {
-                            "Switched to Overprint cotton-white light stock"
+                            "Switched to Overprint Light"
                         } else {
-                            "Switched to Overprint midnight dark stock"
+                            "Switched to Overprint Dark"
                         };
                         state.save_and_apply_config(next, msg);
                     }
@@ -1197,6 +1200,7 @@ fn render_desktop_shell(
                     }
                     if kofi_resp
                         .on_hover_text("Support Path of Buttplug 2 on Ko-fi (ko-fi.com/cmoswipe)")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
                         open_external_url(KOFI_URL);
@@ -3168,6 +3172,416 @@ mod tests {
             assert!(
                 !wiz_sub.intersects(rescan_btn),
                 "PoE2 Setup subtitle ({wiz_sub:?}) must not overlap Re-scan button ({rescan_btn:?}) at {size:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn advanced_drawer_sliders_defer_mid_drag_and_commit_on_release() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempdir().unwrap();
+
+        // 1) Vibrations -> "More strength options" -> Global Scale slider defers mid-drag & commits on release.
+        let cfg_v = dir.path().join("vib.toml");
+        let mut st_v = make_test_state(&rt, cfg_v.clone());
+        st_v.active_tab = NavTab::Vibrations;
+        let ctx_v = egui::Context::default();
+        let pal_v = apply_desktop_theme(&ctx_v, "adaptive");
+        ctx_v.global_style_mut(|s| s.animation_time = 0.0);
+        let sz_v = egui::Vec2::new(1140.0, 1400.0);
+
+        let _ = run_shell_frame(&ctx_v, &mut st_v, &pal_v, sz_v, Vec::new(), true);
+        let out_v = run_shell_frame(&ctx_v, &mut st_v, &pal_v, sz_v, Vec::new(), true);
+        let more_pos = find_text_rect_in_shapes(&out_v.shapes, "More strength options")
+            .expect("More strength options drawer must render")
+            .center();
+        let _ = run_shell_frame(
+            &ctx_v,
+            &mut st_v,
+            &pal_v,
+            sz_v,
+            vec![
+                egui::Event::PointerMoved(more_pos),
+                egui::Event::PointerButton {
+                    pos: more_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            true,
+        );
+        let _ = run_shell_frame(
+            &ctx_v,
+            &mut st_v,
+            &pal_v,
+            sz_v,
+            vec![egui::Event::PointerButton {
+                pos: more_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            true,
+        );
+        let exp_v = run_shell_frame(&ctx_v, &mut st_v, &pal_v, sz_v, Vec::new(), true);
+        let scale_lbl = find_text_rect_in_shapes(&exp_v.shapes, "Global Scale:")
+            .expect("Global Scale slider must render when More strength options is expanded");
+        let sc0 = egui::pos2(scale_lbl.right() + 50.0, scale_lbl.center().y);
+        let sc1 = egui::pos2(scale_lbl.right() + 135.0, scale_lbl.center().y);
+        let init_scale = st_v.config.safety.intensity_scale;
+
+        let _ = run_shell_frame(
+            &ctx_v,
+            &mut st_v,
+            &pal_v,
+            sz_v,
+            vec![
+                egui::Event::PointerMoved(sc0),
+                egui::Event::PointerButton {
+                    pos: sc0,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            true,
+        );
+        let _ = run_shell_frame(
+            &ctx_v,
+            &mut st_v,
+            &pal_v,
+            sz_v,
+            vec![egui::Event::PointerMoved(sc1)],
+            true,
+        );
+        let dragged_scale = st_v.config.safety.intensity_scale;
+        assert!((dragged_scale - init_scale).abs() > 1e-4);
+        assert!(st_v.pending_save.as_ref().is_some_and(|p| p.active_drag));
+        assert!(!cfg_v.exists(), "Global Scale drag must not flush mid-drag");
+        st_v.pending_save.as_mut().unwrap().ready_at = Instant::now() - Duration::from_secs(1);
+        for _ in 0..2 {
+            let _ = run_shell_frame(&ctx_v, &mut st_v, &pal_v, sz_v, Vec::new(), true);
+            assert!(st_v.pending_save.as_ref().is_some_and(|p| p.active_drag));
+            assert!(!cfg_v.exists());
+        }
+        let _ = run_shell_frame(
+            &ctx_v,
+            &mut st_v,
+            &pal_v,
+            sz_v,
+            vec![egui::Event::PointerButton {
+                pos: sc1,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            true,
+        );
+        assert!(st_v.pending_save.is_none());
+        assert!((load_config(&cfg_v).unwrap().safety.intensity_scale - dragged_scale).abs() < 1e-6);
+
+        // 2) Settings -> "Advanced audio, DSP & log tuning" sliders (Min RMS, Min SNR, Screen scan interval)
+        // defer while dragging/paused and commit on release, including after Tol: focus loss.
+        let cfg_s = dir.path().join("settings.toml");
+        let mut st_s = make_test_state(&rt, cfg_s.clone());
+        st_s.active_tab = NavTab::Settings;
+        let ctx_s = egui::Context::default();
+        let pal_s = apply_desktop_theme(&ctx_s, "adaptive");
+        ctx_s.global_style_mut(|s| s.animation_time = 0.0);
+        let sz_s = egui::Vec2::new(1140.0, 2600.0);
+
+        let _ = run_shell_frame(&ctx_s, &mut st_s, &pal_s, sz_s, Vec::new(), true);
+        for hdr in [
+            "Customize Tier Screen RGB Rules",
+            "Advanced audio, DSP & log tuning",
+        ] {
+            let _ = run_shell_frame(&ctx_s, &mut st_s, &pal_s, sz_s, Vec::new(), true);
+            let o = run_shell_frame(&ctx_s, &mut st_s, &pal_s, sz_s, Vec::new(), true);
+            let pos = find_text_rect_in_shapes(&o.shapes, hdr).unwrap().center();
+            let _ = run_shell_frame(
+                &ctx_s,
+                &mut st_s,
+                &pal_s,
+                sz_s,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                true,
+            );
+            let _ = run_shell_frame(
+                &ctx_s,
+                &mut st_s,
+                &pal_s,
+                sz_s,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                true,
+            );
+        }
+        let exp_s = run_shell_frame(&ctx_s, &mut st_s, &pal_s, sz_s, Vec::new(), true);
+
+        for (label, extract) in [
+            (
+                "Min RMS gate",
+                Box::new(|c: &AppConfig| c.audio.min_rms as f64) as Box<dyn Fn(&AppConfig) -> f64>,
+            ),
+            (
+                "Min SNR",
+                Box::new(|c: &AppConfig| c.audio.min_snr_ratio as f64),
+            ),
+            (
+                "Screen scan interval",
+                Box::new(|c: &AppConfig| c.screen.interval_ms as f64),
+            ),
+        ] {
+            let lbl = find_text_rect_in_shapes(&exp_s.shapes, label)
+                .unwrap_or_else(|| panic!("Settings advanced slider '{label}' missing"));
+            let p0 = egui::pos2(lbl.right() + 50.0, lbl.center().y);
+            let p1 = egui::pos2(lbl.right() + 130.0, lbl.center().y);
+            let before = extract(&st_s.config);
+
+            let _ = run_shell_frame(
+                &ctx_s,
+                &mut st_s,
+                &pal_s,
+                sz_s,
+                vec![
+                    egui::Event::PointerMoved(p0),
+                    egui::Event::PointerButton {
+                        pos: p0,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                true,
+            );
+            let _ = run_shell_frame(
+                &ctx_s,
+                &mut st_s,
+                &pal_s,
+                sz_s,
+                vec![egui::Event::PointerMoved(p1)],
+                true,
+            );
+            let after = extract(&st_s.config);
+            assert!(
+                (after - before).abs() > 1e-5,
+                "dragging '{label}' must change draft value (before={before}, after={after})"
+            );
+            assert!(
+                st_s.pending_save.as_ref().is_some_and(|p| p.active_drag),
+                "dragging '{label}' must keep active_drag == true"
+            );
+            st_s.pending_save.as_mut().unwrap().ready_at = Instant::now() - Duration::from_secs(1);
+            let _ = run_shell_frame(&ctx_s, &mut st_s, &pal_s, sz_s, Vec::new(), true);
+            assert!(
+                st_s.pending_save.as_ref().is_some_and(|p| p.active_drag),
+                "pausing mid-drag on '{label}' must not prematurely flush"
+            );
+
+            let _ = run_shell_frame(
+                &ctx_s,
+                &mut st_s,
+                &pal_s,
+                sz_s,
+                vec![egui::Event::PointerButton {
+                    pos: p1,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                true,
+            );
+            assert!(
+                st_s.pending_save.is_none(),
+                "releasing '{label}' must commit immediately"
+            );
+            let disk_val = extract(&load_config(&cfg_s).unwrap());
+            assert!(
+                (disk_val - after).abs() < 1e-4,
+                "disk value for '{label}' must match dragged value ({disk_val} vs {after})"
+            );
+        }
+    }
+
+    #[test]
+    fn usability_regressions_wizard_step_sync_tier_row_click_and_home_drop_chips() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempdir().unwrap();
+
+        // 1) PoE2 Setup: typing a custom folder in Step 2 and clicking "4 Finish" in step bar syncs path.
+        let mut st_w = make_test_state(&rt, dir.path().join("wiz.toml"));
+        st_w.active_tab = NavTab::FilterStudio;
+        st_w.wizard_step = 1;
+        let ctx_w = egui::Context::default();
+        let pal_w = apply_desktop_theme(&ctx_w, "adaptive");
+        let sz_w = egui::Vec2::new(1140.0, 900.0);
+        let _ = run_shell_frame(&ctx_w, &mut st_w, &pal_w, sz_w, Vec::new(), true);
+        st_w.wizard_dir_input = "/tmp/my_custom_poe2_dir".to_string();
+        let o_w = run_shell_frame(&ctx_w, &mut st_w, &pal_w, sz_w, Vec::new(), true);
+        let step4_pos = find_text_rect_in_shapes(&o_w.shapes, "4 Finish")
+            .expect("step 4 button must render")
+            .center();
+        let _ = run_shell_frame(
+            &ctx_w,
+            &mut st_w,
+            &pal_w,
+            sz_w,
+            vec![
+                egui::Event::PointerMoved(step4_pos),
+                egui::Event::PointerButton {
+                    pos: step4_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: step4_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            true,
+        );
+        let o_rev = run_shell_frame(&ctx_w, &mut st_w, &pal_w, sz_w, Vec::new(), true);
+        assert_eq!(st_w.wizard_step, 3);
+        assert_eq!(
+            st_w.wizard_plan.target_filter_dir,
+            std::path::PathBuf::from("/tmp/my_custom_poe2_dir")
+        );
+        assert!(
+            find_text_rect_in_shapes(&o_rev.shapes, "/tmp/my_custom_poe2_dir").is_some(),
+            "Step 4 Review must display the custom directory typed on Step 2"
+        );
+
+        // 2) PoE2 Setup Step 1: clicking description text selects that detection option.
+        st_w.wizard_step = 0;
+        let _ = run_shell_frame(&ctx_w, &mut st_w, &pal_w, sz_w, Vec::new(), true);
+        let o_det = run_shell_frame(&ctx_w, &mut st_w, &pal_w, sz_w, Vec::new(), true);
+        let desc_pos = find_text_rect_in_shapes(&o_det.shapes, "Inaudible to human ears")
+            .expect("Ultrasonic description must render")
+            .center();
+        let _ = run_shell_frame(
+            &ctx_w,
+            &mut st_w,
+            &pal_w,
+            sz_w,
+            vec![
+                egui::Event::PointerMoved(desc_pos),
+                egui::Event::PointerButton {
+                    pos: desc_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: desc_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            true,
+        );
+        assert_eq!(
+            st_w.wizard_plan.detection,
+            crate::wizard::WizardDetectionChoice::Ultrasonic
+        );
+
+        // 3) Vibrations: clicking the subtitle area of a tier row selects that tier.
+        let mut st_t = make_test_state(&rt, dir.path().join("tier.toml"));
+        st_t.active_tab = NavTab::Vibrations;
+        st_t.selected_tier = "rare".to_string();
+        let ctx_t = egui::Context::default();
+        let pal_t = apply_desktop_theme(&ctx_t, "adaptive");
+        let sz_t = egui::Vec2::new(1140.0, 900.0);
+        let _ = run_shell_frame(&ctx_t, &mut st_t, &pal_t, sz_t, Vec::new(), true);
+        let o_t = run_shell_frame(&ctx_t, &mut st_t, &pal_t, sz_t, Vec::new(), true);
+        let magic_lbl = find_text_rect_in_shapes(&o_t.shapes, "Magic").unwrap();
+        let row_sub_pos = egui::pos2(magic_lbl.center().x + 25.0, magic_lbl.bottom() + 14.0);
+        let _ = run_shell_frame(
+            &ctx_t,
+            &mut st_t,
+            &pal_t,
+            sz_t,
+            vec![
+                egui::Event::PointerMoved(row_sub_pos),
+                egui::Event::PointerButton {
+                    pos: row_sub_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: row_sub_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            true,
+        );
+        assert_eq!(
+            st_t.selected_tier, "magic",
+            "clicking anywhere inside the Magic tier row body must select 'magic'"
+        );
+
+        // 4) Home TRY A DROP hides disabled character events (Whisper, New area) by default.
+        let mut st_h = make_test_state(&rt, dir.path().join("home.toml"));
+        st_h.show_first_run_banner = false;
+        st_h.active_tab = NavTab::Dashboard;
+        let ctx_h = egui::Context::default();
+        let pal_h = apply_desktop_theme(&ctx_h, "adaptive");
+        let sz_h = egui::Vec2::new(1140.0, 760.0);
+        let _ = run_shell_frame(&ctx_h, &mut st_h, &pal_h, sz_h, Vec::new(), true);
+        let o_h = run_shell_frame(&ctx_h, &mut st_h, &pal_h, sz_h, Vec::new(), true);
+        assert!(find_text_rect_in_shapes(&o_h.shapes, "Jackpot").is_some());
+        assert!(find_text_rect_in_shapes(&o_h.shapes, "Level up").is_some());
+        assert!(
+            find_text_rect_in_shapes(&o_h.shapes, "Whisper").is_none(),
+            "disabled Whisper event should not clutter Home TRY A DROP chips"
+        );
+        assert!(
+            find_text_rect_in_shapes(&o_h.shapes, "New area").is_none(),
+            "disabled New area event should not clutter Home TRY A DROP chips"
+        );
+
+        // 5) Home @820x760 minimum width: What triggers your toy & Audio ready never overlap,
+        // and Top Bar Settings tab & Cap chip never overlap at 820px or 960px.
+        for w in [820.0_f32, 960.0, 1140.0] {
+            let sz = egui::Vec2::new(w, 760.0);
+            let _ = run_shell_frame(&ctx_h, &mut st_h, &pal_h, sz, Vec::new(), true);
+            let o = run_shell_frame(&ctx_h, &mut st_h, &pal_h, sz, Vec::new(), true);
+            let triggers = find_text_rect_in_shapes(&o.shapes, "What triggers your toy").unwrap();
+            let audio_rdy = find_text_rect_in_shapes(&o.shapes, "Audio ready").unwrap();
+            assert!(
+                !triggers.intersects(audio_rdy),
+                "Home triggers label ({triggers:?}) must not overlap Audio ready ({audio_rdy:?}) at {w}px"
+            );
+            let settings_tab = find_text_rect_in_shapes(&o.shapes, "Settings").unwrap();
+            let cap_chip = find_text_rect_in_shapes(&o.shapes, "Cap ").unwrap();
+            assert!(
+                settings_tab.right() + 8.0 < cap_chip.left(),
+                "Top bar Settings ({settings_tab:?}) must stay clear of Cap ({cap_chip:?}) at {w}px"
             );
         }
     }
