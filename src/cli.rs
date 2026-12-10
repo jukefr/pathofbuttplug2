@@ -352,8 +352,9 @@ pub enum Command {
     /// Generate the lossless WAV loot-filter cue pack and manifest
     Sounds {
         /// Output directory for generated WAV files
-        #[arg(short = 'o', long = "out-dir", default_value = "./sounds")]
-        out_dir: PathBuf,
+        /// Output directory (defaults to your auto-detected PoE2 filter folder for FilterBlade compatibility, or ./sounds if not found)
+        #[arg(short = 'o', long = "out-dir")]
+        out_dir: Option<PathBuf>,
 
         /// Cue mode: audible (dual-tone chimes), ultrasonic (16.3-19.0 kHz stealth), or legacy
         #[arg(short = 'm', long, value_enum, default_value_t = CliSoundMode::Audible)]
@@ -367,8 +368,8 @@ pub enum Command {
         #[arg(long = "install-poe2")]
         install_poe2: bool,
 
-        /// Relative sound subfolder used with --install-poe2 (defaults to "pob2")
-        #[arg(long = "sound-subdir", default_value = "pob2")]
+        /// Optional relative sound subfolder inside PoE2 filter dir (empty = root folder, matching FilterBlade default)
+        #[arg(long = "sound-subdir", default_value = "")]
         sound_subdir: String,
     },
 
@@ -405,7 +406,7 @@ pub enum Command {
         #[arg(short = 'm', long, value_enum, default_value_t = CliFilterMode::Audio)]
         mode: CliFilterMode,
 
-        /// Optional relative sound subfolder inside PoE2 filter dir (e.g. "pob2")
+        /// Optional relative sound subfolder inside PoE2 filter dir (omit for PoE2 root folder, matching FilterBlade default)
         #[arg(long = "sound-subdir")]
         sound_subdir: Option<String>,
 
@@ -850,9 +851,22 @@ mod tests {
                 sample_rate,
                 ..
             } => {
-                assert_eq!(out_dir, PathBuf::from("./sounds"));
+                assert_eq!(out_dir, Some(PathBuf::from("./sounds")));
                 assert_eq!(mode, CliSoundMode::Ultrasonic);
                 assert_eq!(sample_rate, 48_000);
+            }
+            _ => panic!("expected Sounds"),
+        }
+
+        let default_sounds = Cli::try_parse_from(["pathofbuttplug2", "sounds"]).unwrap();
+        match default_sounds.command.unwrap() {
+            Command::Sounds {
+                out_dir,
+                sound_subdir,
+                ..
+            } => {
+                assert!(out_dir.is_none());
+                assert!(sound_subdir.is_empty());
             }
             _ => panic!("expected Sounds"),
         }

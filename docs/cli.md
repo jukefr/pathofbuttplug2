@@ -30,9 +30,9 @@ pathofbuttplug2 run --headless                       # unified mode with JSON st
 pathofbuttplug2 serve --port 36401                   # local HTTP bridge server only
 pathofbuttplug2 detect --mode all                    # headless audio + Client.txt + screen detection
 pathofbuttplug2 detect --mode screen --dry-run       # test silent screen box detection without Intiface
-pathofbuttplug2 sounds --out-dir ./sounds            # generate lossless WAV dual-tone cue pack
+pathofbuttplug2 sounds                                # generate cues directly in PoE2 root filter folder (FilterBlade default, or ./sounds)
 pathofbuttplug2 sounds --mode ultrasonic             # generate stealth 16.3-19.0 kHz WAV cue pack
-pathofbuttplug2 sounds --install-poe2                # generate and copy cues into your PoE2 filter folder
+pathofbuttplug2 sounds --install-poe2                # generate and install cues into your PoE2 root filter folder
 pathofbuttplug2 embed -i tink.mp3 -t jackpot -o 6jackpot.wav
 pathofbuttplug2 filter --mode audio --install-poe2   # write PathOfButtplug2.filter into PoE2 filter folder
 pathofbuttplug2 filter --patch NeverSink.filter      # safely clone & patch an existing .filter (adds --watermark-custom for custom sounds)
@@ -47,11 +47,22 @@ pathofbuttplug2 completions bash                     # also zsh, fish, powershel
 
 ## Wiring up your Path of Exile 2 loot filter
 
-The fastest way is running the guided Setup Wizard (auto-opens on first launch, or run `pathofbuttplug2 wizard`, or press `w` inside the TUI). It auto-detects your PoE2 filter folder and existing `.filter` files (such as NeverSink/FilterBlade), installs lossless audible or ultrasonic WAV cues, optionally watermarks your existing custom sounds, writes or safely clones & patches your `.filter` file, and verifies all generated WAV cues offline with the DSP detector.
+The fastest way is running the guided Setup Wizard (auto-opens on first launch, or run `pathofbuttplug2 wizard`, or press `w` inside the TUI). It auto-detects your PoE2 filter folder and existing `.filter` files (such as NeverSink/FilterBlade), installs lossless audible or ultrasonic WAV cues directly into the standard PoE2 root filter folder, optionally watermarks your existing custom sounds, writes or safely clones & patches your `.filter` file, and verifies all generated WAV cues offline with the DSP detector.
 
-Or run the steps manually:
+### Using FilterBlade (enable Custom Sounds)
 
-1. Generate the cue pack (audible or ultrasonic) and install it into your PoE2 filter folder:
+Generated cues (`1trash.wav`, `2currency.wav`, `3magic.wav`, `4maps.wav`, `5uniques.wav`, `6jackpot.wav`) install directly into the PoE2 root filter folder (`%USERPROFILE%\Documents\My Games\Path of Exile 2\` on Windows, or your Steam Proton `compatdata/2694490/pfx/drive_c/users/steamuser/Documents/My Games/Path of Exile 2/` folder on Linux) with no subfolder. That matches the exact folder FilterBlade filters expect when Custom Sounds are enabled.
+
+1. Open [FilterBlade](https://www.filterblade.xyz/) and switch the game selector to **PoE 2**.
+2. **Enable Custom Sounds** in FilterBlade: pick **Custom Sounds** under **Overview / Style**, or open **Customize** and switch each tier's **Sound** option to **Custom**.
+3. Pick one of the two FilterBlade workflows:
+   - **Use Path of Buttplug 2's generated WAV cues (works with FilterBlade Sync or Download):** run `pathofbuttplug2 sounds` (or the Setup Wizard / Filter Studio) to install the 6 WAV files into your PoE2 root filter folder, assign `1trash.wav`, `2currency.wav`, `3magic.wav`, `4maps.wav`, `5uniques.wav`, and `6jackpot.wav` to your tiers in FilterBlade, then **Sync** or **Download** your filter.
+   - **Keep your own FilterBlade drop sounds with ultrasonic watermarks:** enable **Custom Sounds** in FilterBlade with your preferred sound files, download the `.filter` into your PoE2 filter folder, and run `pathofbuttplug2 filter --patch <your-filter>.filter --watermark-custom` (or use **Clone & Patch** / the Setup Wizard).
+4. In Path of Exile 2, open **Options -> Game -> Item Filter**, select your filter, and click **Reload**.
+
+### Manual CLI steps
+
+1. Generate the cue pack (audible or ultrasonic) directly into your PoE2 root filter folder (falls back to `./sounds` if PoE2 is not detected):
    ```bash
    pathofbuttplug2 sounds --mode audible --install-poe2
    ```
@@ -59,11 +70,11 @@ Or run the steps manually:
    ```bash
    pathofbuttplug2 embed --input DivineOrb.mp3 --tier jackpot --output 6jackpot.wav
    ```
-2. Generate a starter `.filter` file (automatically pointing to `pob2/*.wav` to match `sounds --install-poe2`), or copy its `CustomAlertSound` lines into your existing `.filter`:
+2. Generate a starter `.filter` file pointing to the PoE2 root filter folder (matching FilterBlade's default custom sound location), or clone and patch an existing FilterBlade `.filter`:
    ```bash
    pathofbuttplug2 filter --mode audio --install-poe2
    ```
-3. Verify offline before entering a map:
+3. Verify offline before entering a map (point to `6jackpot.wav` in your PoE2 filter folder or `./sounds/6jackpot.wav`):
    ```bash
    pathofbuttplug2 test-audio ./sounds/6jackpot.wav --noise 0.30
    ```

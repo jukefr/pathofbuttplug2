@@ -30,8 +30,10 @@ Older single-tone scripts missed drops or misfired during loud combat because th
 
 If you do not want to hear extra chimes, you have two options:
 
-1. Generate lossless ultrasonic `.wav` cues (`16.3 kHz` to `19.0 kHz`) with `pathofbuttplug2 sounds --mode ultrasonic`. Because PoE2 plays uncompressed `.wav` files directly without MP3 low-pass filtering, those frequencies stay intact on wired audio devices and USB DACs while sitting above normal game SFX (note: some Bluetooth A2DP headsets roll off frequencies above ~15-16 kHz, in which case `audible` mode is recommended).
-2. Keep your existing NeverSink or FilterBlade drop sounds and embed an ultrasonic watermark directly into them with `pathofbuttplug2 embed --input DivineOrb.mp3 --tier jackpot --output 6jackpot.wav`. Both audible and ultrasonic bands run simultaneously by default (`dual_band = true`).
+1. Generate lossless ultrasonic `.wav` cues (`16.3 kHz` to `19.0 kHz`) with `pathofbuttplug2 sounds --mode ultrasonic`. By default, `pathofbuttplug2` writes `1trash.wav`, `2currency.wav`, `3magic.wav`, `4maps.wav`, `5uniques.wav`, and `6jackpot.wav` directly into your PoE2 root filter folder (`Documents/My Games/Path of Exile 2/`), matching FilterBlade's default custom sound location. Because PoE2 plays uncompressed `.wav` files directly without MP3 low-pass filtering, those frequencies stay intact on wired audio devices and USB DACs while sitting above normal game SFX (note: some Bluetooth A2DP headsets roll off frequencies above ~15-16 kHz, in which case `audible` mode is recommended).
+2. Keep your existing NeverSink or FilterBlade drop sounds and embed an ultrasonic watermark directly into them with `pathofbuttplug2 embed --input DivineOrb.mp3 --tier jackpot --output 6jackpot.wav` (or `pathofbuttplug2 filter --patch <file>.filter --watermark-custom`). Both audible and ultrasonic bands run simultaneously by default (`dual_band = true`).
+
+When building or syncing a filter on [FilterBlade](https://www.filterblade.xyz/) (PoE 2), remember to enable **Custom Sounds** (under **Overview / Style -> Custom Sounds**, or **Customize -> Sound -> Custom** per tier) so the filter uses `CustomAlertSound` files from your PoE2 filter folder.
 
 ## Silent alternative: screen RGB loot-label detection
 

@@ -230,7 +230,8 @@ pub fn render_filter_studio(ui: &mut Ui, state: &mut DesktopAppState, pal: &Desk
                     ui.label("Sound Subfolder:");
                     ui.add(
                         egui::TextEdit::singleline(&mut state.sound_pack_subdir)
-                            .desired_width(140.0),
+                            .hint_text("(PoE2 root - FilterBlade default)")
+                            .desired_width(220.0),
                     );
                 });
             } else {
@@ -240,11 +241,18 @@ pub fn render_filter_studio(ui: &mut Ui, state: &mut DesktopAppState, pal: &Desk
                         egui::TextEdit::singleline(&mut state.sound_pack_dir_input)
                             .desired_width(280.0),
                     );
-                    if ui.button("Browse…").clicked() {
+                    if ui.button("Browse...").clicked() {
                         state.spawn_file_picker(FilePickTarget::SoundPackOutDir);
                     }
                 });
             }
+            ui.label(
+                RichText::new(
+                    "FilterBlade: WAV cues (1trash.wav, 2currency.wav, 3magic.wav, 4maps.wav, 5uniques.wav, 6jackpot.wav) install directly in the PoE2 root filter folder. In FilterBlade, enable Custom Sounds (Overview/Style -> Custom Sounds, or Customize -> Sound -> Custom per tier) and assign those filenames.",
+                )
+                .size(11.5)
+                .color(pal.muted),
+            );
             if ui
                 .add_enabled(
                     !state.sound_pack_busy,
@@ -265,7 +273,7 @@ pub fn render_filter_studio(ui: &mut Ui, state: &mut DesktopAppState, pal: &Desk
         ui.collapsing("Clone & Patch Any Existing .filter File (NeverSink / FilterBlade)", |ui| {
             ui.label(
                 RichText::new(
-                    "Safely clones your existing PoE2 .filter without modifying the original, injecting CustomAlertSound cues (and optionally ultrasonic-watermarking your custom sounds).",
+                    "Safely clones your existing PoE2 .filter without modifying the original, injecting CustomAlertSound cues (and optionally ultrasonic-watermarking your custom sounds). Tip: if you want to watermark your own FilterBlade drop sounds, enable Custom Sounds in FilterBlade before downloading your .filter.",
                 )
                 .size(12.0)
                 .color(pal.muted),
@@ -296,7 +304,8 @@ pub fn render_filter_studio(ui: &mut Ui, state: &mut DesktopAppState, pal: &Desk
                 ui.label("Sound Subfolder:");
                 ui.add(
                     egui::TextEdit::singleline(&mut state.filter_patch_subdir)
-                        .desired_width(110.0),
+                        .hint_text("(PoE2 root - FilterBlade default)")
+                        .desired_width(210.0),
                 );
                 ui.checkbox(
                     &mut state.filter_patch_watermark,
@@ -610,12 +619,32 @@ fn render_wizard_step_filter(ui: &mut Ui, state: &mut DesktopAppState, pal: &Des
     ui.horizontal_wrapped(|ui| {
         ui.label("Sound Subfolder:");
         ui.add(
-            egui::TextEdit::singleline(&mut state.wizard_plan.sound_subdir).desired_width(110.0),
+            egui::TextEdit::singleline(&mut state.wizard_plan.sound_subdir)
+                .hint_text("(PoE2 root - FilterBlade default)")
+                .desired_width(210.0),
         );
         ui.add_space(10.0);
         ui.checkbox(
             &mut state.wizard_plan.verify_sounds_dsp,
             "Self-test all generated WAV cues offline with DSP detector",
+        );
+    });
+
+    ui.add_space(8.0);
+    subcard_frame(pal).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(
+            RichText::new("FilterBlade Tip: Enable Custom Sounds")
+                .size(12.5)
+                .strong()
+                .color(pal.accent),
+        );
+        ui.label(
+            RichText::new(
+                "By default, WAV cues install straight into the PoE2 root filter folder (Documents/My Games/Path of Exile 2/), where FilterBlade looks for custom sounds. On FilterBlade (PoE2), enable Custom Sounds (Overview/Style -> Custom Sounds, or Customize -> Sound -> Custom per tier): assign 1trash.wav, 2currency.wav, 3magic.wav, 4maps.wav, 5uniques.wav, 6jackpot.wav for manual/synced filters, or enable Custom Sounds before downloading a .filter if you want PoB2 to watermark your own custom sounds.",
+            )
+            .size(11.5)
+            .color(pal.muted),
         );
     });
 }

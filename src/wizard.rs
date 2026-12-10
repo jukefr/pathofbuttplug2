@@ -268,7 +268,7 @@ impl WizardPlan {
             uses_staging_fallback,
             existing_filters,
             existing_filter_idx: 0,
-            sound_subdir: "pob2".to_string(),
+            sound_subdir: String::new(),
             verify_sounds_dsp: true,
             feel: VibrationFeel::detect(&config.safety),
             max_intensity: config.safety.max_intensity,
@@ -536,9 +536,18 @@ pub fn execute_wizard_plan(
             }
         }
         WizardFilterAction::SoundsOnly => {
+            let refs: Vec<String> = AppConfig::loot_tier_names()
+                .iter()
+                .map(|tier| format_sound_ref(&tier_filename(tier), sub_opt))
+                .collect();
             let jackpot_ref = format_sound_ref(&tier_filename("jackpot"), sub_opt);
+            next_steps.push(
+                "In FilterBlade (PoE2), enable Custom Sounds (Overview/Style -> Custom Sounds, or Customize -> Sound -> Custom per tier)."
+                    .to_string(),
+            );
             next_steps.push(format!(
-                "Add CustomAlertSound \"{jackpot_ref}\" 300 (and tiers 1-5) to your FilterBlade rules."
+                "Assign these WAV files from your PoE2 filter folder to your tiers: {} (e.g. CustomAlertSound \"{jackpot_ref}\" 300), then Download or Sync and reload in PoE2.",
+                refs.join(", ")
             ));
         }
         WizardFilterAction::Skip => {}
@@ -787,15 +796,22 @@ pub fn run_classic_wizard(
         }
 
         if plan.detection.uses_audio_cues() && plan.filter_action != WizardFilterAction::Skip {
+            let sub_default = if plan.clean_sound_subdir().is_empty() {
+                "PoE2 root (FilterBlade default)"
+            } else {
+                &plan.sound_subdir
+            };
             let sub_in = prompt_line(
                 &mut reader,
-                &format!(
-                    "Sound subfolder inside filter dir [Enter={}]",
-                    plan.sound_subdir
-                ),
+                &format!("Sound subfolder inside filter dir [Enter={sub_default}]"),
             )?;
             if !sub_in.is_empty() {
                 plan.sound_subdir = sub_in;
+            }
+            if plan.filter_action == WizardFilterAction::SoundsOnly {
+                println!(
+                    "  Tip: In FilterBlade (PoE2), enable Custom Sounds (Overview/Style -> Custom Sounds, or Customize -> Sound -> Custom) and assign 1trash.wav .. 6jackpot.wav."
+                );
             }
         }
         println!();
@@ -998,7 +1014,8 @@ mod tests {
         let filter_path = report.filter_written.unwrap();
         assert_eq!(filter_path, poe2_dir.join("PathOfButtplug2.filter"));
         let filter_text = fs::read_to_string(&filter_path).unwrap();
-        assert!(filter_text.contains(r#"CustomAlertSound "pob2/6jackpot.wav" 300"#));
+        assert!(filter_text.contains(r#"CustomAlertSound "6jackpot.wav" 300"#));
+        assert!(poe2_dir.join("6jackpot.wav").exists());
 
         let saved = load_config(&cfg_path).unwrap();
         assert_eq!(saved.theme, "tokyo-night");
@@ -1064,8 +1081,10 @@ Show
             poe2_dir.join("NeverSink_Strict_PathOfButtplug2.filter")
         );
         let patched_txt = fs::read_to_string(&patched_path).unwrap();
-        assert!(patched_txt.contains(r#"CustomAlertSound "pob2/tink_jackpot.wav" 300"#));
-        assert!(patched_txt.contains(r#"CustomAlertSound "pob2/5uniques.wav" 250"#));
+        assert!(patched_txt.contains(r#"CustomAlertSound "tink_jackpot_pob2.wav" 300"#));
+        assert!(patched_txt.contains(r#"CustomAlertSound "5uniques.wav" 250"#));
+        assert!(poe2_dir.join("tink_jackpot_pob2.wav").exists());
+        assert!(poe2_dir.join("5uniques.wav").exists());
 
         let saved = load_config(&cfg_path).unwrap();
         assert_eq!(saved.audio.mode, SoundMode::Ultrasonic);
@@ -1216,5 +1235,43 @@ Show
         bad_plan.filter_action = WizardFilterAction::StarterFilter;
         assert!(execute_wizard_plan(&bad_plan, &base, &cfg_path_fail).is_err());
         assert!(!cfg_path_fail.exists());
+    }
+
+    #[test]
+    fn sounds_only_plan_installs_in_poe2_root_with_filterblade_custom_sound_instructions() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let poe2_dir = dir.path().join("poe2");
+        let base = AppConfig::default();
+
+        let env = WizardEnvironment {
+            poe2_filter_dirs: vec![poe2_dir.clone()],
+            ..Default::default()
+        };
+        let mut plan = WizardPlan::from_env_and_config(&env, &base);
+        plan.detection = WizardDetectionChoice::Audible;
+        plan.filter_action = WizardFilterAction::SoundsOnly;
+
+        let report = execute_wizard_plan(&plan, &base, &cfg_path).unwrap();
+        assert_eq!(report.sounds_written.len(), 6);
+        assert!(report.filter_written.is_none());
+        assert!(poe2_dir.join("1trash.wav").exists());
+        assert!(poe2_dir.join("6jackpot.wav").exists());
+        assert!(
+            report
+                .next_steps
+                .iter()
+                .any(|s| s.contains("FilterBlade") && s.contains("Custom Sounds")),
+            "expected FilterBlade Custom Sounds instructions in next_steps: {:?}",
+            report.next_steps
+        );
+        assert!(
+            report
+                .next_steps
+                .iter()
+                .any(|s| s.contains("1trash.wav") && s.contains("6jackpot.wav")),
+            "expected generated WAV filenames in next_steps: {:?}",
+            report.next_steps
+        );
     }
 }

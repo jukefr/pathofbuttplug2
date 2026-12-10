@@ -533,12 +533,12 @@ impl DesktopAppState {
             sound_pack_mode,
             sound_pack_rate,
             sound_pack_install_poe2: true,
-            sound_pack_subdir: "pob2".to_string(),
+            sound_pack_subdir: String::new(),
             sound_pack_busy: false,
 
             filter_patch_input: String::new(),
             filter_patch_output: String::new(),
-            filter_patch_subdir: "pob2".to_string(),
+            filter_patch_subdir: String::new(),
             filter_patch_watermark: true,
             filter_patch_busy: false,
             filter_patch_result: None,
@@ -802,6 +802,11 @@ impl DesktopAppState {
                         self.wizard_plan.target_filter_dir = first.clone();
                         self.wizard_plan.uses_staging_fallback = false;
                         self.wizard_dir_input = first.display().to_string();
+                    }
+                    if self.sound_pack_dir_input == "./sounds"
+                        && let Some(first) = env.poe2_filter_dirs.first()
+                    {
+                        self.sound_pack_dir_input = first.display().to_string();
                     }
                     self.wizard_env = env;
                     self.wizard_plan.refresh_existing_filters();

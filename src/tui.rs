@@ -2443,7 +2443,7 @@ fn build_wizard_body_lines(
                         let v = if sel && wiz.editing_text {
                             format!("{}▏", wiz.edit_buffer)
                         } else if wiz.plan.clean_sound_subdir().is_empty() {
-                            "(root folder)".into()
+                            "(PoE2 root, FilterBlade default)".into()
                         } else {
                             wiz.plan.sound_subdir.clone()
                         };
@@ -2481,7 +2481,7 @@ fn build_wizard_body_lines(
                 }
                 WizardFilterAction::PatchAndWatermarkFilter => {
                     format!(
-                        "Embeds ultrasonic signatures into custom sounds + clones .filter{filter_count_note}."
+                        "Watermarks custom sounds + clones .filter (enable Custom Sounds in FilterBlade){filter_count_note}."
                     )
                 }
                 WizardFilterAction::StarterFilter => {
@@ -2490,7 +2490,8 @@ fn build_wizard_body_lines(
                     )
                 }
                 WizardFilterAction::SoundsOnly => {
-                    "Installs 6 lossless WAV cues for manual wiring in FilterBlade.".to_string()
+                    "Installs 6 WAV cues in PoE2 root. In FilterBlade: enable Custom Sounds -> 1trash..6jackpot.wav."
+                        .to_string()
                 }
                 WizardFilterAction::Skip => {
                     "Only saves config.toml; you can run [w] Wizard or `sounds`/`filter` later."

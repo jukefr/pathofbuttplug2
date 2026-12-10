@@ -581,33 +581,57 @@ async fn run_cli_async(config_path: PathBuf, command: Command) -> Result<()> {
         } => {
             let (config, _) = load_config_without_creating(&config_path)?;
             let sound_mode: SoundMode = mode.into();
-            let (manifest, files) = write_sound_pack(&config, &out_dir, sample_rate, sound_mode)?;
+            let clean_sub = sanitize_sound_subdir(&sound_subdir);
+            let detected_dirs = discover_poe2_filter_dirs();
+            let primary_dir = if let Some(explicit_dir) = out_dir {
+                explicit_dir
+            } else if let Some(first_poe2) = detected_dirs.first() {
+                if clean_sub.is_empty() {
+                    first_poe2.clone()
+                } else {
+                    first_poe2.join(&clean_sub)
+                }
+            } else {
+                PathBuf::from("./sounds")
+            };
+            let (manifest, files) =
+                write_sound_pack(&config, &primary_dir, sample_rate, sound_mode)?;
             let mut installed_dirs = Vec::new();
             if install_poe2 {
-                let dirs = discover_poe2_filter_dirs();
-                if dirs.is_empty() {
+                if detected_dirs.is_empty() {
                     bail!(
                         "Could not auto-detect Path of Exile 2 filter directory. Generated WAV cues are in {} — copy them into your PoE2 filter folder manually.",
-                        out_dir.display()
+                        primary_dir.display()
                     );
                 }
-                let clean_sub = sanitize_sound_subdir(&sound_subdir);
-                for dir in dirs {
+                for dir in detected_dirs {
                     let target = if clean_sub.is_empty() {
                         dir
                     } else {
                         dir.join(&clean_sub)
                     };
-                    write_sound_pack(&config, &target, sample_rate, sound_mode)?;
+                    if target != primary_dir {
+                        write_sound_pack(&config, &target, sample_rate, sound_mode)?;
+                    }
                     installed_dirs.push(target);
                 }
+            } else if detected_dirs.iter().any(|d| {
+                let target = if clean_sub.is_empty() {
+                    d.clone()
+                } else {
+                    d.join(&clean_sub)
+                };
+                target == primary_dir
+            }) {
+                installed_dirs.push(primary_dir.clone());
             }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "ok": true,
-                    "outDir": out_dir,
+                    "outDir": primary_dir,
                     "installedPoe2Dirs": installed_dirs,
+                    "filterbladeHint": "In FilterBlade (PoE2), enable Custom Sounds (Overview/Style -> Custom Sounds, or Customize -> Sound -> Custom per tier) and assign 1trash.wav, 2currency.wav, 3magic.wav, 4maps.wav, 5uniques.wav, 6jackpot.wav from your PoE2 filter folder.",
                     "manifest": manifest,
                     "files": files,
                 }))?
@@ -648,7 +672,7 @@ async fn run_cli_async(config_path: PathBuf, command: Command) -> Result<()> {
             let (config, _) = load_config_without_creating(&config_path)?;
             let filter_mode: FilterMode = mode.into();
             if let Some(input_filter) = patch {
-                let effective_subdir = sound_subdir.as_deref().or(Some("pob2"));
+                let effective_subdir = sound_subdir.as_deref();
                 let out_path = out.unwrap_or_else(|| suggested_patched_filter_path(&input_filter));
                 let report = patch_filter_file(
                     &input_filter,
@@ -665,8 +689,8 @@ async fn run_cli_async(config_path: PathBuf, command: Command) -> Result<()> {
                         "Could not auto-detect Path of Exile 2 filter directory. Pass `--out <path>` instead."
                     );
                 }
-                // Match `sounds --install-poe2` default subfolder (`pob2`) unless caller overrode it.
-                let effective_subdir = sound_subdir.as_deref().or(Some("pob2"));
+                // Default to the PoE2 root filter folder (matching FilterBlade's custom sound default).
+                let effective_subdir = sound_subdir.as_deref();
                 let mut written = Vec::new();
                 for dir in dirs {
                     let target = dir.join("PathOfButtplug2.filter");
