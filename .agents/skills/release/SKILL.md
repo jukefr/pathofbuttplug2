@@ -66,17 +66,22 @@ podman run --rm \
 tar -C "$DIST_DIR/musl" -czf "$DIST_DIR/pathofbuttplug2-${TAG}-x86_64-unknown-linux-musl.tar.gz" pathofbuttplug2
 
 # 3. Windows native (x86_64-pc-windows-msvc via cargo-xwin)
+mkdir -p "$DIST_DIR/cargo-win/registry" "$DIST_DIR/xwin-cache"
 podman run --rm \
   -v "$PWD:/src:ro" -v "$DIST_DIR/win:/out" \
-  -v "$DIST_DIR/cargo-win:/cargo" -v "$DIST_DIR/target-win:/target" \
-  -w /src -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
+  -v "$DIST_DIR/cargo-win/registry:/usr/local/cargo/registry" \
+  -v "$DIST_DIR/target-win:/target" \
+  -v "$DIST_DIR/xwin-cache:/xwin" \
+  -w /src -e CARGO_TARGET_DIR=/target -e XWIN_CACHE_DIR=/xwin \
   ghcr.io/rust-cross/cargo-xwin:latest \
   sh -eu -c '
+    rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+    rustup default stable
     cargo xwin build --release --target x86_64-pc-windows-msvc
     cp /target/x86_64-pc-windows-msvc/release/pathofbuttplug2.exe /out/pathofbuttplug2.exe
   '
 file "$DIST_DIR/win/pathofbuttplug2.exe" | grep -q "PE32+ executable"
-(cd "$DIST_DIR/win" && zip -9 "$DIST_DIR/pathofbuttplug2-${TAG}-x86_64-pc-windows-msvc.zip" pathofbuttplug2.exe)
+python3 -c "import zipfile; z=zipfile.ZipFile('$DIST_DIR/pathofbuttplug2-${TAG}-x86_64-pc-windows-msvc.zip','w',zipfile.ZIP_DEFLATED,compresslevel=9); z.write('$DIST_DIR/win/pathofbuttplug2.exe','pathofbuttplug2.exe'); z.close()"
 
 # 4. Generate and verify SHA256SUMS.txt
 (cd "$DIST_DIR" && sha256sum \
