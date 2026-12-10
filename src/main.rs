@@ -1,15 +1,21 @@
 mod audio_capture;
 mod cli;
 mod config;
+mod desktop_entry;
 mod dsp;
 mod filter;
+#[cfg(feature = "desktop")]
+mod gui;
 mod http;
+mod icon;
 mod intiface;
 mod log_watcher;
 mod screen;
 mod service;
 mod sounds;
 mod theme;
+#[cfg(feature = "desktop")]
+mod tray;
 mod tui;
 mod updater;
 mod vibes;
@@ -17,11 +23,15 @@ mod wizard;
 
 use crate::audio_capture::{AudioChunk, CaptureStatus, list_audio_sources, spawn_audio_capture};
 use crate::cli::{
-    Cli, Command, DetectMode, PairArgs, ServerCommand, VibesCommand, print_completions,
+    Cli, Command, DaemonCommand, DesktopEntryCommand, DetectMode, PairArgs, ServerCommand,
+    VibesCommand, print_completions,
 };
 use crate::config::{
     AppConfig, HapticStep, ServerMode, SoundMode, default_tiers, load_config,
     load_config_without_creating, save_config, validate_intiface_url,
+};
+use crate::desktop_entry::{
+    desktop_integration_status, install_desktop_entry, uninstall_desktop_entry,
 };
 use crate::dsp::{SignalTelemetry, TonePatternDetector};
 use crate::filter::{
@@ -55,9 +65,14 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Duration, sleep};
 
-#[tokio::main]
-async fn main() {
-    if let Err(err) = run_main().await {
+fn main() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to initialize Tokio runtime");
+    let res = run_main(&rt);
+    rt.shutdown_timeout(Duration::from_millis(500));
+    if let Err(err) = res {
         if !tui::is_fullscreen_active() {
             eprintln!("error: {err:#}");
         }
@@ -65,12 +80,46 @@ async fn main() {
     }
 }
 
-async fn run_main() -> Result<()> {
-    updater::cleanup_old_update_backups();
-    let cli = Cli::parse();
+#[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+struct DesktopRunOptions {
+    config_path: PathBuf,
+    minimized: bool,
+    enable_tray: bool,
+    no_http: bool,
+    port: Option<u16>,
+    audio_source: Option<String>,
+    log_path: Option<PathBuf>,
+    screen: bool,
+    open_wizard: bool,
+}
 
+#[derive(Debug)]
+enum MainDispatch {
+    Update,
+    Desktop(DesktopRunOptions),
+    DaemonStop(PathBuf),
+    DaemonShow(PathBuf),
+    CliAsync {
+        config_path: PathBuf,
+        command: Command,
+    },
+}
+
+fn should_launch_desktop_by_default() -> bool {
+    #[cfg(feature = "desktop")]
+    {
+        gui::has_desktop_display()
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        false
+    }
+}
+
+fn resolve_main_dispatch(cli: Cli, desktop_by_default: bool) -> MainDispatch {
     if cli.update {
-        return handle_update(false).await;
+        return MainDispatch::Update;
     }
 
     let config_path = cli.resolved_config_path();
@@ -82,18 +131,423 @@ async fn run_main() -> Result<()> {
             mode: None,
             server_mode: None,
         }
-    } else {
-        cli.command.unwrap_or(Command::Run {
-            headless: false,
+    } else if let Some(cmd) = cli.command {
+        cmd
+    } else if cli.tui {
+        Command::Tui {
             no_http: false,
             port: None,
             audio_source: None,
             log_path: None,
             screen: false,
-        })
+        }
+    } else if cli.gui || cli.minimized || desktop_by_default {
+        Command::Gui {
+            minimized: cli.minimized,
+            no_tray: false,
+            no_http: false,
+            port: None,
+            audio_source: None,
+            log_path: None,
+            screen: false,
+            wizard: false,
+        }
+    } else {
+        Command::Run {
+            headless: false,
+            tui: false,
+            gui: false,
+            minimized: false,
+            no_tray: false,
+            no_http: false,
+            port: None,
+            audio_source: None,
+            log_path: None,
+            screen: false,
+        }
     };
 
+    // Route Desktop GUI commands directly on the OS main thread (outside `rt.block_on`).
     match command {
+        Command::Gui {
+            minimized,
+            no_tray,
+            no_http,
+            port,
+            audio_source,
+            log_path,
+            screen,
+            wizard,
+        } => MainDispatch::Desktop(DesktopRunOptions {
+            config_path,
+            minimized,
+            enable_tray: !no_tray,
+            no_http,
+            port,
+            audio_source,
+            log_path,
+            screen,
+            open_wizard: wizard,
+        }),
+        Command::Run {
+            headless: false,
+            tui: false,
+            gui,
+            minimized,
+            no_tray,
+            no_http,
+            port,
+            audio_source,
+            log_path,
+            screen,
+        } if gui || minimized || no_tray => MainDispatch::Desktop(DesktopRunOptions {
+            config_path,
+            minimized,
+            enable_tray: !no_tray,
+            no_http,
+            port,
+            audio_source,
+            log_path,
+            screen,
+            open_wizard: false,
+        }),
+        Command::Daemon { action } => match action.unwrap_or(DaemonCommand::Start {
+            no_tray: false,
+            no_http: false,
+            port: None,
+            audio_source: None,
+            log_path: None,
+            screen: false,
+        }) {
+            DaemonCommand::Start {
+                no_tray,
+                no_http,
+                port,
+                audio_source,
+                log_path,
+                screen,
+            } => {
+                if !no_tray && desktop_by_default {
+                    MainDispatch::Desktop(DesktopRunOptions {
+                        config_path,
+                        minimized: true,
+                        enable_tray: true,
+                        no_http,
+                        port,
+                        audio_source,
+                        log_path,
+                        screen,
+                        open_wizard: false,
+                    })
+                } else {
+                    MainDispatch::CliAsync {
+                        config_path,
+                        command: Command::Run {
+                            headless: true,
+                            tui: false,
+                            gui: false,
+                            minimized: false,
+                            no_tray: true,
+                            no_http,
+                            port,
+                            audio_source,
+                            log_path,
+                            screen,
+                        },
+                    }
+                }
+            }
+            DaemonCommand::Stop => MainDispatch::DaemonStop(config_path),
+            DaemonCommand::Show => MainDispatch::DaemonShow(config_path),
+        },
+        other => MainDispatch::CliAsync {
+            config_path,
+            command: other,
+        },
+    }
+}
+
+fn run_main(rt: &tokio::runtime::Runtime) -> Result<()> {
+    updater::cleanup_old_update_backups();
+    let cli = Cli::parse();
+    match resolve_main_dispatch(cli, should_launch_desktop_by_default()) {
+        MainDispatch::Update => rt.block_on(handle_update(false)),
+        MainDispatch::Desktop(opts) => run_desktop_entry(rt, opts),
+        MainDispatch::DaemonStop(config_path) => rt.block_on(handle_daemon_stop(&config_path)),
+        MainDispatch::DaemonShow(config_path) => rt.block_on(handle_daemon_show(&config_path)),
+        MainDispatch::CliAsync {
+            config_path,
+            command,
+        } => rt.block_on(run_cli_async(config_path, command)),
+    }
+}
+
+fn run_desktop_entry(rt: &tokio::runtime::Runtime, opts: DesktopRunOptions) -> Result<()> {
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = (rt, opts);
+        bail!(
+            "This binary was built without the `desktop` GUI feature. Use `pathofbuttplug2 tui` for the terminal dashboard or install the Desktop release build."
+        );
+    }
+
+    #[cfg(feature = "desktop")]
+    {
+        let (mut config, is_first_run) = {
+            let (cfg, existed) = load_config_without_creating(&opts.config_path)?;
+            if existed && !opts.config_path.exists() {
+                save_config(&cfg, &opts.config_path)?;
+            }
+            (cfg, !existed)
+        };
+        if let Some(src) = opts.audio_source {
+            config.audio.source = src;
+        }
+        if let Some(lp) = opts.log_path {
+            config.log_watcher.client_log_path = Some(lp);
+            config.log_watcher.enabled = true;
+        }
+        if opts.screen {
+            config.screen.enabled = true;
+        }
+        let listen_port = if opts.no_http {
+            None
+        } else {
+            if let Some(p) = opts.port {
+                config.http_port = p;
+            }
+            Some(config.http_port)
+        };
+
+        // Single-instance ergonomics: if a matching desktop daemon is already running, never
+        // spawn a second competing daemon/tray icon. If launching visibly (or with `--wizard`),
+        // focus the existing window; if launching minimized (`daemon start` / autostart), exit cleanly.
+        if let Some(port) = listen_port {
+            let show_existing = !opts.minimized || opts.open_wizard;
+            match rt.block_on(try_handle_existing_desktop_daemon(
+                port,
+                &opts.config_path,
+                show_existing,
+                opts.open_wizard,
+            )) {
+                ExistingDesktopAction::Focused => {
+                    if std::io::stdout().is_terminal() {
+                        println!("Focused already-running Path of Buttplug 2 desktop window.");
+                    }
+                    return Ok(());
+                }
+                ExistingDesktopAction::AlreadyRunningInTray => {
+                    if std::io::stdout().is_terminal() {
+                        println!("Path of Buttplug 2 desktop daemon is already running.");
+                    }
+                    return Ok(());
+                }
+                ExistingDesktopAction::NotRunning => {}
+            }
+        }
+
+        gui::detach_console_if_standalone();
+
+        let show_handle = gui::DesktopShowHandle::new();
+        let show_cb_handle = show_handle.clone();
+        let tokio_handle = rt.handle().clone();
+
+        let (launch_ctx, shutdown_rx) = rt.block_on(async {
+            let bridge: Arc<dyn HapticBridge> = Arc::new(IntifaceBridge::new_from_config(&config));
+            let service = Arc::new(LootHapticsService::new(bridge.clone(), config.clone()));
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+            let _reconnect = spawn_reconnect_supervisor(bridge.clone(), shutdown_rx.clone());
+
+            let (capture_status_tx, capture_status_rx) = watch::channel(CaptureStatus {
+                active: false,
+                backend: "starting".into(),
+                source: config.audio.source.clone(),
+                sample_rate: config.audio.sample_rate,
+                last_error: None,
+            });
+            let (telemetry_tx, telemetry_rx) = watch::channel(SignalTelemetry::default());
+            let initial_log = if config.log_watcher.enabled {
+                resolve_client_log_path(&config.log_watcher)
+            } else {
+                None
+            };
+            let (log_display_tx, log_display_rx) =
+                watch::channel(initial_log.as_ref().map(|p| p.display().to_string()));
+            let (screen_err_tx, screen_err_rx) = watch::channel::<Option<String>>(None);
+            let (config_reload_tx, config_reload_rx) = watch::channel(config.clone());
+
+            spawn_detector_supervisor(
+                config.clone(),
+                service.clone(),
+                capture_status_tx,
+                telemetry_tx,
+                log_display_tx,
+                screen_err_tx,
+                config_reload_rx,
+                shutdown_rx.clone(),
+                false,
+            );
+
+            let mut active_http_port = None;
+            let mut http_bind_error = None;
+            if let Some(port) = listen_port {
+                let addr = SocketAddr::from(([127, 0, 0, 1], port));
+                match tokio::net::TcpListener::bind(addr).await {
+                    Ok(listener) => {
+                        active_http_port = Some(port);
+                        let router = build_router(HttpAppState {
+                            config_path: opts.config_path.clone(),
+                            bridge: bridge.clone(),
+                            service: service.clone(),
+                            config_reload_tx: Some(config_reload_tx.clone()),
+                            ui_mode: "desktop",
+                            ui_show_cb: Some(Arc::new(move |tab| {
+                                show_cb_handle.show_window(tab);
+                            })),
+                            shutdown_tx: Some(shutdown_tx.clone()),
+                        });
+                        let mut http_stop = shutdown_rx.clone();
+                        tokio::spawn(async move {
+                            let _ = axum::serve(listener, router)
+                                .with_graceful_shutdown(async move {
+                                    let _ = http_stop.changed().await;
+                                })
+                                .await;
+                        });
+                    }
+                    Err(err) => {
+                        http_bind_error = Some(format!(
+                            "HTTP server disabled (could not bind {addr}: {err})"
+                        ));
+                    }
+                }
+            }
+
+            let launch_ctx = gui::state::DesktopLaunchContext {
+                tokio: tokio_handle,
+                config_path: opts.config_path,
+                initial_config: config,
+                bridge,
+                service,
+                capture_status_rx,
+                telemetry_rx,
+                log_display_rx,
+                screen_err_rx,
+                config_reload_tx,
+                active_http_port,
+                http_bind_error,
+                open_wizard_on_start: opts.open_wizard,
+                is_first_run,
+                start_minimized: opts.minimized,
+                enable_tray: opts.enable_tray,
+                wizard_overrides: WizardStartupOverrides::default(),
+                shutdown_tx,
+            };
+            (launch_ctx, shutdown_rx)
+        });
+
+        gui::run_desktop_app(launch_ctx, show_handle, shutdown_rx)
+    }
+}
+
+async fn run_cli_async(config_path: PathBuf, command: Command) -> Result<()> {
+    match command {
+        Command::Gui { .. } | Command::Daemon { .. } => {
+            unreachable!("Gui and Daemon are handled on the OS main thread")
+        }
+        Command::DesktopEntry { action } => {
+            let act = action.unwrap_or(DesktopEntryCommand::Status { json: false });
+            match act {
+                DesktopEntryCommand::Install { autostart } => {
+                    let st = install_desktop_entry(autostart)?;
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                    Ok(())
+                }
+                DesktopEntryCommand::Uninstall => {
+                    let st = uninstall_desktop_entry()?;
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                    Ok(())
+                }
+                DesktopEntryCommand::Status { json: as_json } => {
+                    let st = desktop_integration_status();
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&st)?);
+                    } else {
+                        println!("Desktop Integration ({})", st.platform);
+                        println!(
+                            "  Launcher shortcut: {}",
+                            if st.launcher_installed {
+                                st.launcher_path
+                                    .as_ref()
+                                    .map(|p| format!("installed ({})", p.display()))
+                                    .unwrap_or_else(|| "installed".into())
+                            } else {
+                                "not installed (run `pathofbuttplug2 desktop-entry install`)".into()
+                            }
+                        );
+                        println!(
+                            "  Launch at login:   {}",
+                            if st.autostart_enabled {
+                                "enabled"
+                            } else {
+                                "disabled"
+                            }
+                        );
+                    }
+                    Ok(())
+                }
+            }
+        }
+        Command::Tui {
+            no_http,
+            port,
+            audio_source,
+            log_path,
+            screen,
+        } => {
+            let (mut config, is_first_run) = {
+                let (cfg, existed) = load_config_without_creating(&config_path)?;
+                if existed && !config_path.exists() {
+                    save_config(&cfg, &config_path)?;
+                }
+                (cfg, !existed)
+            };
+            if let Some(src) = audio_source {
+                config.audio.source = src;
+            }
+            if let Some(lp) = log_path {
+                config.log_watcher.client_log_path = Some(lp);
+                config.log_watcher.enabled = true;
+            }
+            if screen {
+                config.screen.enabled = true;
+            }
+            let listen_port = if no_http {
+                None
+            } else {
+                if let Some(p) = port {
+                    config.http_port = p;
+                }
+                Some(config.http_port)
+            };
+            let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            if !is_tty {
+                bail!(
+                    "`pathofbuttplug2 tui` requires an interactive terminal. Use `pathofbuttplug2 run --headless` for non-interactive mode."
+                );
+            }
+            run_unified(
+                config_path,
+                config,
+                listen_port,
+                true,
+                is_first_run,
+                is_first_run,
+                WizardStartupOverrides::default(),
+            )
+            .await
+        }
         Command::Completions { shell } => {
             print_completions(shell);
             Ok(())
@@ -446,6 +900,9 @@ async fn run_main() -> Result<()> {
                 bridge: bridge.clone(),
                 service: service.clone(),
                 config_reload_tx: None,
+                ui_mode: "serve",
+                ui_show_cb: None,
+                shutdown_tx: Some(shutdown_tx.clone()),
             });
             let addr = SocketAddr::from(([127, 0, 0, 1], listen_port));
             let listener = tokio::net::TcpListener::bind(addr)
@@ -463,7 +920,7 @@ async fn run_main() -> Result<()> {
             }
 
             axum::serve(listener, router)
-                .with_graceful_shutdown(wait_for_ctrl_c(shutdown_tx))
+                .with_graceful_shutdown(wait_for_ctrl_c_or_shutdown(shutdown_tx, shutdown_rx))
                 .await?;
 
             let _ = service.emergency_stop().await;
@@ -489,14 +946,21 @@ async fn run_main() -> Result<()> {
         }
         Command::Run {
             headless,
+            tui: force_tui,
+            gui: _,
+            minimized: _,
+            no_tray: _,
             no_http,
             port,
             audio_source,
             log_path,
             screen,
         } => {
-            let use_tui =
-                !headless && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            if force_tui && !is_tty {
+                bail!("`--tui` requires an interactive terminal.");
+            }
+            let use_tui = !headless && is_tty;
             let (mut config, is_first_run) = if use_tui {
                 let (cfg, existed) = load_config_without_creating(&config_path)?;
                 if existed && !config_path.exists() {
@@ -2042,6 +2506,9 @@ async fn run_unified(
                     bridge: bridge.clone(),
                     service: service.clone(),
                     config_reload_tx: Some(config_reload_tx.clone()),
+                    ui_mode: if use_tui { "tui" } else { "headless" },
+                    ui_show_cb: None,
+                    shutdown_tx: Some(shutdown_tx.clone()),
                 });
                 let mut http_stop = shutdown_rx.clone();
                 tokio::spawn(async move {
@@ -2093,10 +2560,133 @@ async fn run_unified(
                 "screenEnabled": config.screen.enabled,
             }))?
         );
-        wait_for_ctrl_c(shutdown_tx).await;
+        wait_for_ctrl_c_or_shutdown(shutdown_tx, shutdown_rx).await;
         let _ = service.emergency_stop().await;
         let _ = bridge.disconnect().await;
         Ok(())
+    }
+}
+
+#[cfg(feature = "desktop")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExistingDesktopAction {
+    NotRunning,
+    Focused,
+    AlreadyRunningInTray,
+}
+
+#[cfg(feature = "desktop")]
+async fn try_handle_existing_desktop_daemon(
+    http_port: u16,
+    config_path: &std::path::Path,
+    show_window: bool,
+    open_wizard: bool,
+) -> ExistingDesktopAction {
+    let Some(live) = fetch_matching_live_daemon_status(http_port, config_path).await else {
+        return ExistingDesktopAction::NotRunning;
+    };
+    if live.get("uiMode").and_then(|v| v.as_str()) != Some("desktop") {
+        return ExistingDesktopAction::NotRunning;
+    }
+    if !show_window {
+        return ExistingDesktopAction::AlreadyRunningInTray;
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_millis(800))
+        .build()
+    else {
+        return ExistingDesktopAction::NotRunning;
+    };
+    let req = client.post(format!("http://127.0.0.1:{http_port}/ui/show"));
+    let req = if open_wizard {
+        req.json(&json!({ "tab": "wizard" }))
+    } else {
+        req
+    };
+    if req
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false)
+    {
+        ExistingDesktopAction::Focused
+    } else {
+        ExistingDesktopAction::NotRunning
+    }
+}
+
+async fn handle_daemon_show(config_path: &std::path::Path) -> Result<()> {
+    let (config, _) = load_config_without_creating(config_path)?;
+    if fetch_matching_live_daemon_status(config.http_port, config_path)
+        .await
+        .is_none()
+    {
+        bail!(
+            "No running pathofbuttplug2 daemon found on http://127.0.0.1:{} for {}",
+            config.http_port,
+            config_path.display()
+        );
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    let resp = client
+        .post(format!("http://127.0.0.1:{}/ui/show", config.http_port))
+        .send()
+        .await
+        .context("Failed to contact running daemon")?;
+    if !resp.status().is_success() {
+        let body = resp.json::<serde_json::Value>().await.ok();
+        let err = body
+            .as_ref()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()))
+            .unwrap_or("daemon does not have a desktop GUI window");
+        bail!("{err}");
+    }
+    println!("Brought Path of Buttplug 2 desktop window to the front.");
+    Ok(())
+}
+
+async fn handle_daemon_stop(config_path: &std::path::Path) -> Result<()> {
+    let (config, _) = load_config_without_creating(config_path)?;
+    if fetch_matching_live_daemon_status(config.http_port, config_path)
+        .await
+        .is_none()
+    {
+        bail!(
+            "No running pathofbuttplug2 daemon found on http://127.0.0.1:{} for {}",
+            config.http_port,
+            config_path.display()
+        );
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .build()?;
+    let resp = client
+        .post(format!("http://127.0.0.1:{}/shutdown", config.http_port))
+        .send()
+        .await
+        .context("Failed to contact running daemon")?;
+    if !resp.status().is_success() {
+        bail!("Daemon rejected shutdown request (HTTP {})", resp.status());
+    }
+    println!("Stopped all haptic devices and requested clean daemon shutdown.");
+    Ok(())
+}
+
+async fn wait_for_ctrl_c_or_shutdown(
+    shutdown_tx: watch::Sender<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    tokio::select! {
+        _ = wait_for_ctrl_c(shutdown_tx) => {}
+        _ = async {
+            while !*shutdown_rx.borrow() {
+                if shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        } => {}
     }
 }
 
@@ -2602,6 +3192,9 @@ mod tests {
             bridge,
             service,
             config_reload_tx: None,
+            ui_mode: "test",
+            ui_show_cb: None,
+            shutdown_tx: None,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2615,5 +3208,116 @@ mod tests {
             "expected actionable 503 error, got: {err}"
         );
         server_task.abort();
+    }
+
+    #[test]
+    fn resolve_main_dispatch_routes_run_no_tray_and_cli_modes_correctly() {
+        // `run --no-tray` must launch the Desktop App without a tray icon rather than falling into TUI.
+        for desktop_by_default in [true, false] {
+            let cli = Cli::try_parse_from(["pathofbuttplug2", "run", "--no-tray"]).unwrap();
+            match resolve_main_dispatch(cli, desktop_by_default) {
+                MainDispatch::Desktop(opts) => {
+                    assert!(
+                        !opts.enable_tray,
+                        "expected tray disabled for `run --no-tray`"
+                    );
+                    assert!(!opts.minimized);
+                    assert!(!opts.open_wizard);
+                }
+                other => panic!(
+                    "expected Desktop dispatch for `run --no-tray` (desktop_by_default={desktop_by_default}), got {other:?}"
+                ),
+            }
+        }
+
+        // `run --minimized` and `run --gui --no-tray` route to Desktop with matching options.
+        let cli = Cli::try_parse_from(["pathofbuttplug2", "run", "--minimized"]).unwrap();
+        match resolve_main_dispatch(cli, false) {
+            MainDispatch::Desktop(opts) => {
+                assert!(opts.minimized);
+                assert!(opts.enable_tray);
+            }
+            other => panic!("expected Desktop dispatch for `run --minimized`, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["pathofbuttplug2", "run", "--gui", "--no-tray", "--screen"])
+            .unwrap();
+        match resolve_main_dispatch(cli, false) {
+            MainDispatch::Desktop(opts) => {
+                assert!(!opts.minimized);
+                assert!(!opts.enable_tray);
+                assert!(opts.screen);
+            }
+            other => panic!("expected Desktop dispatch for `run --gui --no-tray`, got {other:?}"),
+        }
+
+        // Plain `run`, `run --tui`, and `run --headless` remain in terminal/headless CLI routing.
+        for args in [
+            vec!["pathofbuttplug2", "run"],
+            vec!["pathofbuttplug2", "run", "--tui"],
+            vec!["pathofbuttplug2", "run", "--headless"],
+        ] {
+            let cli = Cli::try_parse_from(args.clone()).unwrap();
+            match resolve_main_dispatch(cli, true) {
+                MainDispatch::CliAsync {
+                    command: Command::Run { .. },
+                    ..
+                } => {}
+                other => panic!("expected CliAsync(Run) for {args:?}, got {other:?}"),
+            }
+        }
+
+        // Bare invocation routes to Desktop when a display is present and falls back to Run otherwise.
+        let bare = Cli::try_parse_from(["pathofbuttplug2"]).unwrap();
+        assert!(matches!(
+            resolve_main_dispatch(bare, true),
+            MainDispatch::Desktop(DesktopRunOptions {
+                minimized: false,
+                enable_tray: true,
+                ..
+            })
+        ));
+        let bare = Cli::try_parse_from(["pathofbuttplug2"]).unwrap();
+        assert!(matches!(
+            resolve_main_dispatch(bare, false),
+            MainDispatch::CliAsync {
+                command: Command::Run {
+                    headless: false,
+                    tui: false,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // Top-level `--tui` overrides default Desktop launch.
+        let tui = Cli::try_parse_from(["pathofbuttplug2", "--tui"]).unwrap();
+        assert!(matches!(
+            resolve_main_dispatch(tui, true),
+            MainDispatch::CliAsync {
+                command: Command::Tui { .. },
+                ..
+            }
+        ));
+
+        // `daemon start` vs `daemon start --no-tray`.
+        let d_start = Cli::try_parse_from(["pathofbuttplug2", "daemon", "start"]).unwrap();
+        assert!(matches!(
+            resolve_main_dispatch(d_start, true),
+            MainDispatch::Desktop(DesktopRunOptions {
+                minimized: true,
+                enable_tray: true,
+                ..
+            })
+        ));
+        let d_no_tray =
+            Cli::try_parse_from(["pathofbuttplug2", "daemon", "start", "--no-tray"]).unwrap();
+        assert!(matches!(
+            resolve_main_dispatch(d_no_tray, true),
+            MainDispatch::CliAsync {
+                command: Command::Run { headless: true, .. },
+                ..
+            }
+        ));
     }
 }

@@ -22,6 +22,9 @@ pub struct HttpAppState {
     pub bridge: Arc<dyn HapticBridge>,
     pub service: Arc<LootHapticsService>,
     pub config_reload_tx: Option<watch::Sender<AppConfig>>,
+    pub ui_mode: &'static str,
+    pub ui_show_cb: Option<Arc<dyn Fn(Option<String>) + Send + Sync>>,
+    pub shutdown_tx: Option<watch::Sender<bool>>,
 }
 
 pub fn build_router(state: HttpAppState) -> Router {
@@ -40,6 +43,8 @@ pub fn build_router(state: HttpAppState) -> Router {
         .route("/bridge/scan/stop", post(bridge_scan_stop))
         .route("/bridge/select", post(bridge_select_device))
         .route("/bridge/test", post(bridge_test_pulse))
+        .route("/ui/show", post(ui_show))
+        .route("/shutdown", post(daemon_shutdown))
         .with_state(state)
 }
 
@@ -47,6 +52,7 @@ async fn index(State(state): State<HttpAppState>) -> Json<Value> {
     Json(json!({
         "name": "pathofbuttplug2",
         "version": env!("CARGO_PKG_VERSION"),
+        "uiMode": state.ui_mode,
         "configPath": state.config_path,
         "routes": [
             "GET /",
@@ -62,7 +68,9 @@ async fn index(State(state): State<HttpAppState>) -> Json<Value> {
             "POST /bridge/scan/start",
             "POST /bridge/scan/stop",
             "POST /bridge/select",
-            "POST /bridge/test"
+            "POST /bridge/test",
+            "POST /ui/show",
+            "POST /shutdown"
         ]
     }))
 }
@@ -77,6 +85,7 @@ async fn status(State(state): State<HttpAppState>) -> Json<Value> {
     let service = state.service.state().await;
     Json(json!({
         "configPath": state.config_path,
+        "uiMode": state.ui_mode,
         "config": cfg,
         "bridge": bridge,
         "service": service,
@@ -313,6 +322,55 @@ async fn emergency_stop(State(state): State<HttpAppState>) -> impl IntoResponse 
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct UiShowRequest {
+    #[serde(default)]
+    tab: Option<String>,
+}
+
+async fn ui_show(State(state): State<HttpAppState>, body: Bytes) -> impl IntoResponse {
+    let tab = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        None
+    } else {
+        serde_json::from_slice::<UiShowRequest>(&body)
+            .ok()
+            .and_then(|req| req.tab)
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+    };
+    if let Some(ref show_cb) = state.ui_show_cb {
+        show_cb(tab);
+        (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "uiMode": state.ui_mode })),
+        )
+    } else {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": format!("Running daemon ({}) does not host a desktop window", state.ui_mode),
+            })),
+        )
+    }
+}
+
+async fn daemon_shutdown(State(state): State<HttpAppState>) -> impl IntoResponse {
+    let _ = state.service.emergency_stop().await;
+    if let Some(ref tx) = state.shutdown_tx {
+        let _ = tx.send(true);
+        (StatusCode::ACCEPTED, Json(json!({ "ok": true })))
+    } else {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": "This server instance does not accept remote shutdown",
+            })),
+        )
+    }
+}
+
 async fn trigger_event(
     State(state): State<HttpAppState>,
     payload: Result<Json<LootEvent>, axum::extract::rejection::JsonRejection>,
@@ -446,6 +504,9 @@ mod tests {
             bridge: bridge.clone(),
             service,
             config_reload_tx: None,
+            ui_mode: "test",
+            ui_show_cb: None,
+            shutdown_tx: None,
         });
 
         let resp = app
@@ -514,6 +575,9 @@ mod tests {
             bridge,
             service,
             config_reload_tx: None,
+            ui_mode: "test",
+            ui_show_cb: None,
+            shutdown_tx: None,
         });
 
         let resp = app
@@ -545,6 +609,9 @@ mod tests {
             bridge,
             service: service.clone(),
             config_reload_tx: Some(reload_tx),
+            ui_mode: "test",
+            ui_show_cb: None,
+            shutdown_tx: None,
         });
 
         let scan_start = app
@@ -655,5 +722,79 @@ mod tests {
         assert_eq!(reload.status(), StatusCode::OK);
         assert_eq!(service.config().await.server_mode, ServerMode::Embedded);
         assert_eq!(reload_rx.borrow().server_mode, ServerMode::Embedded);
+    }
+
+    #[tokio::test]
+    async fn ui_show_and_shutdown_endpoints_trigger_callbacks_and_emergency_stop() {
+        let bridge = Arc::new(StubBridge::new());
+        let service = Arc::new(LootHapticsService::new(
+            bridge.clone(),
+            AppConfig::default(),
+        ));
+        let shown = Arc::new(AtomicUsize::new(0));
+        let shown_tab = Arc::new(std::sync::Mutex::new(None::<String>));
+        let shown_cb = shown.clone();
+        let shown_tab_cb = shown_tab.clone();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let app = build_router(HttpAppState {
+            config_path: PathBuf::from("/tmp/config.toml"),
+            bridge: bridge.clone(),
+            service,
+            config_reload_tx: None,
+            ui_mode: "desktop",
+            ui_show_cb: Some(Arc::new(move |tab| {
+                shown_cb.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut g) = shown_tab_cb.lock() {
+                    *g = tab;
+                }
+            })),
+            shutdown_tx: Some(shutdown_tx),
+        });
+
+        let show_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/ui/show")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(show_resp.status(), StatusCode::OK);
+        assert_eq!(shown.load(Ordering::Relaxed), 1);
+        assert_eq!(*shown_tab.lock().unwrap(), None);
+
+        let wiz_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/ui/show")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"tab":"wizard"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wiz_resp.status(), StatusCode::OK);
+        assert_eq!(shown.load(Ordering::Relaxed), 2);
+        assert_eq!(shown_tab.lock().unwrap().as_deref(), Some("wizard"));
+
+        let quit_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/shutdown")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(quit_resp.status(), StatusCode::ACCEPTED);
+        assert!(*shutdown_rx.borrow());
+        assert_eq!(bridge.stops.load(Ordering::Relaxed), 1);
     }
 }

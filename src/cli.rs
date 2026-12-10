@@ -163,6 +163,18 @@ pub struct Cli {
     #[arg(long = "classic")]
     pub classic: bool,
 
+    /// Launch the fullscreen terminal TUI dashboard instead of the Desktop App
+    #[arg(long = "tui", conflicts_with = "gui")]
+    pub tui: bool,
+
+    /// Launch the native Desktop App with taskbar / system tray icon
+    #[arg(long = "gui", alias = "desktop", conflicts_with = "tui")]
+    pub gui: bool,
+
+    /// Start minimized in the taskbar / system tray without opening the dashboard window
+    #[arg(long = "minimized", alias = "start-in-tray", conflicts_with = "tui")]
+    pub minimized: bool,
+
     /// Check GitHub Releases and update the binary in-place
     #[arg(long = "update")]
     pub update: bool,
@@ -188,11 +200,103 @@ impl Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Run the unified bridge (TUI dashboard + audio/log/screen detectors + local HTTP API)
-    Run {
-        /// Run without fullscreen TUI (emit structured JSON lines to stdout)
+    /// Launch the native Desktop App with taskbar / system tray icon
+    #[command(visible_aliases = ["desktop", "app"])]
+    Gui {
+        /// Start hidden in the system tray without opening the window immediately
+        #[arg(long = "minimized", alias = "start-in-tray")]
+        minimized: bool,
+
+        /// Disable the taskbar / system tray icon
+        #[arg(long = "no-tray")]
+        no_tray: bool,
+
+        /// Disable local HTTP server
         #[arg(long)]
+        no_http: bool,
+
+        /// Override HTTP listen port
+        #[arg(short = 'p', long)]
+        port: Option<u16>,
+
+        /// Override audio loopback source ("auto", "default", "process:<name>", or source name)
+        #[arg(long = "audio-source", alias = "monitor")]
+        audio_source: Option<String>,
+
+        /// Override Path of Exile 2 Client.txt path
+        #[arg(long = "log-path")]
+        log_path: Option<PathBuf>,
+
+        /// Enable experimental silent screen loot-label color detector
+        #[arg(long)]
+        screen: bool,
+
+        /// Open directly on the Guided Setup Wizard
+        #[arg(long)]
+        wizard: bool,
+    },
+
+    /// Launch the fullscreen terminal TUI dashboard (audio/log/screen detectors + local HTTP API)
+    Tui {
+        /// Disable local HTTP server
+        #[arg(long)]
+        no_http: bool,
+
+        /// Override HTTP listen port
+        #[arg(short = 'p', long)]
+        port: Option<u16>,
+
+        /// Override audio loopback source ("auto", "default", "process:<name>", or source name)
+        #[arg(long = "audio-source", alias = "monitor")]
+        audio_source: Option<String>,
+
+        /// Override Path of Exile 2 Client.txt path
+        #[arg(long = "log-path")]
+        log_path: Option<PathBuf>,
+
+        /// Enable experimental silent screen loot-label color detector
+        #[arg(long)]
+        screen: bool,
+    },
+
+    /// Run or control the background tray daemon (start in tray, show window, or stop/quit cleanly)
+    Daemon {
+        #[command(subcommand)]
+        action: Option<DaemonCommand>,
+    },
+
+    /// Install, remove, or check OS app launcher shortcuts & launch-at-login autostart
+    #[command(visible_aliases = ["shortcut", "launcher"])]
+    DesktopEntry {
+        #[command(subcommand)]
+        action: Option<DesktopEntryCommand>,
+    },
+
+    /// Run the unified bridge (Desktop App, fullscreen TUI, or headless JSON + detectors + local HTTP API)
+    Run {
+        /// Run without GUI or fullscreen TUI (emit structured JSON lines to stdout)
+        #[arg(long, conflicts_with_all = ["tui", "gui"])]
         headless: bool,
+
+        /// Force fullscreen terminal TUI dashboard
+        #[arg(long, conflicts_with_all = ["headless", "gui"])]
+        tui: bool,
+
+        /// Force native Desktop App with system tray icon
+        #[arg(long, alias = "desktop", conflicts_with_all = ["headless", "tui"])]
+        gui: bool,
+
+        /// Start Desktop App minimized in the taskbar / system tray
+        #[arg(
+            long = "minimized",
+            alias = "start-in-tray",
+            conflicts_with_all = ["headless", "tui"]
+        )]
+        minimized: bool,
+
+        /// Disable taskbar / system tray icon when running Desktop App
+        #[arg(long = "no-tray", conflicts_with_all = ["headless", "tui"])]
+        no_tray: bool,
 
         /// Disable local HTTP server in unified mode
         #[arg(long)]
@@ -417,6 +521,63 @@ pub enum Command {
         /// Target shell
         #[arg(value_enum)]
         shell: Shell,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonCommand {
+    /// Start the daemon minimized in the system tray (or headless when no GUI display is present)
+    Start {
+        /// Disable the taskbar / system tray icon (headless background mode)
+        #[arg(long = "no-tray")]
+        no_tray: bool,
+
+        /// Disable local HTTP server
+        #[arg(long)]
+        no_http: bool,
+
+        /// Override HTTP listen port
+        #[arg(short = 'p', long)]
+        port: Option<u16>,
+
+        /// Override audio loopback source
+        #[arg(long = "audio-source", alias = "monitor")]
+        audio_source: Option<String>,
+
+        /// Override Path of Exile 2 Client.txt path
+        #[arg(long = "log-path")]
+        log_path: Option<PathBuf>,
+
+        /// Enable experimental silent screen loot-label color detector
+        #[arg(long)]
+        screen: bool,
+    },
+
+    /// Gracefully stop all toys and shut down a running local daemon
+    #[command(visible_alias = "quit")]
+    Stop,
+
+    /// Bring a running Desktop App dashboard window to the front
+    Show,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DesktopEntryCommand {
+    /// Install app launcher entry & icon (Linux .desktop + PNG, Windows Start Menu shortcut)
+    Install {
+        /// Also enable launch-at-login autostart (starts minimized in tray)
+        #[arg(long)]
+        autostart: bool,
+    },
+
+    /// Remove app launcher shortcut, icon, and autostart entry
+    Uninstall,
+
+    /// Show whether app launcher & autostart entries are installed
+    Status {
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -861,6 +1022,87 @@ mod tests {
                 "ws://127.0.0.1:12345",
             ])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_desktop_gui_tui_daemon_and_shortcut_commands() {
+        let top_tui = Cli::try_parse_from(["pathofbuttplug2", "--tui"]).unwrap();
+        assert!(top_tui.tui);
+        assert!(!top_tui.gui);
+
+        let top_min = Cli::try_parse_from(["pathofbuttplug2", "--minimized"]).unwrap();
+        assert!(top_min.minimized);
+
+        assert!(Cli::try_parse_from(["pathofbuttplug2", "--tui", "--gui"]).is_err());
+
+        let gui = Cli::try_parse_from([
+            "pathofbuttplug2",
+            "desktop",
+            "--minimized",
+            "--wizard",
+            "--port",
+            "36405",
+        ])
+        .unwrap();
+        match gui.command.unwrap() {
+            Command::Gui {
+                minimized,
+                wizard,
+                port,
+                ..
+            } => {
+                assert!(minimized);
+                assert!(wizard);
+                assert_eq!(port, Some(36405));
+            }
+            _ => panic!("expected Gui"),
+        }
+
+        let tui = Cli::try_parse_from(["pathofbuttplug2", "tui", "--screen"]).unwrap();
+        match tui.command.unwrap() {
+            Command::Tui { screen, .. } => assert!(screen),
+            _ => panic!("expected Tui"),
+        }
+
+        let stop = Cli::try_parse_from(["pathofbuttplug2", "daemon", "quit"]).unwrap();
+        assert!(matches!(
+            stop.command,
+            Some(Command::Daemon {
+                action: Some(DaemonCommand::Stop)
+            })
+        ));
+
+        let show = Cli::try_parse_from(["pathofbuttplug2", "daemon", "show"]).unwrap();
+        assert!(matches!(
+            show.command,
+            Some(Command::Daemon {
+                action: Some(DaemonCommand::Show)
+            })
+        ));
+
+        let entry =
+            Cli::try_parse_from(["pathofbuttplug2", "shortcut", "install", "--autostart"]).unwrap();
+        assert!(matches!(
+            entry.command,
+            Some(Command::DesktopEntry {
+                action: Some(DesktopEntryCommand::Install { autostart: true })
+            })
+        ));
+
+        let run_min = Cli::try_parse_from(["pathofbuttplug2", "run", "--minimized"]).unwrap();
+        assert!(matches!(
+            run_min.command,
+            Some(Command::Run {
+                minimized: true,
+                headless: false,
+                tui: false,
+                ..
+            })
+        ));
+        assert!(Cli::try_parse_from(["pathofbuttplug2", "run", "--tui", "--minimized"]).is_err());
+        assert!(
+            Cli::try_parse_from(["pathofbuttplug2", "run", "--headless", "--no-tray"]).is_err()
         );
     }
 }

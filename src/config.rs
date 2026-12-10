@@ -359,6 +359,33 @@ impl EmbeddedServerConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopConfig {
+    /// Closing the desktop window hides it to the system tray while keeping the daemon running.
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    /// Start hidden in the system tray without immediately opening the dashboard window.
+    #[serde(default)]
+    pub start_minimized: bool,
+    /// Show the taskbar / system tray icon when running the desktop app.
+    #[serde(default = "default_true")]
+    pub show_tray_icon: bool,
+    /// Automatically check GitHub Releases for updates when the desktop app starts.
+    #[serde(default = "default_true")]
+    pub check_updates_on_startup: bool,
+}
+
+impl Default for DesktopConfig {
+    fn default() -> Self {
+        Self {
+            minimize_to_tray: true,
+            start_minimized: false,
+            show_tray_icon: true,
+            check_updates_on_startup: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_schema_version")]
@@ -375,6 +402,8 @@ pub struct AppConfig {
     pub theme: String,
     #[serde(default)]
     pub embedded: EmbeddedServerConfig,
+    #[serde(default)]
+    pub desktop: DesktopConfig,
     #[serde(default)]
     pub safety: SafetyConfig,
     #[serde(default)]
@@ -413,6 +442,7 @@ impl Default for AppConfig {
             device_name: None,
             theme: default_theme(),
             embedded: EmbeddedServerConfig::default(),
+            desktop: DesktopConfig::default(),
             safety: SafetyConfig::default(),
             audio: AudioConfig::default(),
             log_watcher: LogWatcherConfig::default(),
@@ -1460,5 +1490,29 @@ theme = "tokyo-night"
         assert!(reloaded.embedded.bluetooth_le);
         assert!(reloaded.embedded.websocket_devices);
         assert_eq!(reloaded.embedded.device_websocket_port, 54817);
+    }
+
+    #[test]
+    fn desktop_config_defaults_and_roundtrips_cleanly() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("desktop.toml");
+
+        // Legacy TOML without [desktop] section gets sensible defaults.
+        fs::write(&path, "schema_version = 1\ntheme = \"tokyo-night\"\n").unwrap();
+        let loaded = load_config(&path).unwrap();
+        assert!(loaded.desktop.minimize_to_tray);
+        assert!(!loaded.desktop.start_minimized);
+        assert!(loaded.desktop.show_tray_icon);
+        assert!(loaded.desktop.check_updates_on_startup);
+
+        let mut updated = loaded;
+        updated.desktop.minimize_to_tray = false;
+        updated.desktop.start_minimized = true;
+        updated.desktop.show_tray_icon = false;
+        updated.desktop.check_updates_on_startup = false;
+        save_config(&updated, &path).unwrap();
+
+        let reloaded = load_config(&path).unwrap();
+        assert_eq!(reloaded.desktop, updated.desktop);
     }
 }

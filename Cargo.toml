@@ -13,6 +13,22 @@ categories = ["command-line-utilities", "multimedia::audio"]
 name = "pathofbuttplug2"
 path = "src/main.rs"
 
+[features]
+default = ["desktop"]
+desktop = [
+    "dep:egui",
+    "dep:egui-winit",
+    "dep:egui_glow",
+    "dep:glow",
+    "dep:glutin",
+    "dep:glutin-winit",
+    "dep:ksni",
+    "dep:raw-window-handle",
+    "dep:rfd",
+    "dep:tray-icon",
+    "dep:winit",
+]
+
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
@@ -29,11 +45,19 @@ clap = { version = "4.6", features = ["derive", "env"] }
 clap_complete = "4.6"
 crossterm = { version = "0.29", features = ["event-stream"] }
 dirs = "7"
+egui = { version = "0.38", default-features = false, features = ["default_fonts"], optional = true }
+egui-winit = { version = "0.38", default-features = false, features = ["clipboard", "links", "wayland", "x11"], optional = true }
+egui_glow = { version = "0.38", default-features = false, features = ["winit", "wayland", "x11"], optional = true }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures-util = "0.3"
+glow = { version = "0.17", optional = true }
+glutin = { version = "0.32", default-features = false, features = ["egl", "glx", "wayland", "wgl", "x11"], optional = true }
+glutin-winit = { version = "0.5", default-features = false, features = ["egl", "glx", "wayland", "wgl", "x11"], optional = true }
 hound = "3.5"
 ratatui = "0.30"
+raw-window-handle = { version = "0.6", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"], optional = true }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -43,16 +67,19 @@ tar = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "process", "io-util", "fs"] }
 toml = "1"
 url = "2"
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita", "x11"], optional = true }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus = { version = "0.9", features = ["vendored"] }
+ksni = { version = "0.3", optional = true }
 pulseaudio = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+tray-icon = { version = "0.28", default-features = false, optional = true }
 wasapi = "0.28"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tempfile = "3"

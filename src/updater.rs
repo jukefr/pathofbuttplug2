@@ -41,14 +41,28 @@ pub fn current_version() -> Version {
 }
 
 pub fn target_asset_suffixes() -> Vec<&'static str> {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "desktop"))]
+    {
+        vec![
+            "x86_64-unknown-linux-gnu.tar.gz",
+            "x86_64-unknown-linux-musl.tar.gz",
+        ]
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "desktop")))]
     {
         vec![
             "x86_64-unknown-linux-musl.tar.gz",
             "x86_64-unknown-linux-gnu.tar.gz",
         ]
     }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", feature = "desktop"))]
+    {
+        vec![
+            "aarch64-unknown-linux-gnu.tar.gz",
+            "aarch64-unknown-linux-musl.tar.gz",
+        ]
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", not(feature = "desktop")))]
     {
         vec![
             "aarch64-unknown-linux-musl.tar.gz",
@@ -535,5 +549,15 @@ mod tests {
             picked.name,
             "pathofbuttplug2-v0.3.0-x86_64-unknown-linux-musl.tar.gz"
         );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn linux_target_suffix_preference_matches_desktop_feature() {
+        let suffixes = target_asset_suffixes();
+        #[cfg(feature = "desktop")]
+        assert_eq!(suffixes[0], "x86_64-unknown-linux-gnu.tar.gz");
+        #[cfg(not(feature = "desktop"))]
+        assert_eq!(suffixes[0], "x86_64-unknown-linux-musl.tar.gz");
     }
 }

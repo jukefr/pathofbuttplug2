@@ -15,14 +15,37 @@ if [ "$os" != "Linux" ]; then
     exit 1
 fi
 
+use_headless=0
+if [ "${PATHOFBUTTPLUG2_HEADLESS:-0}" = "1" ]; then
+    use_headless=1
+elif [ "${PATHOFBUTTPLUG2_DESKTOP:-0}" != "1" ]; then
+    if command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; then
+        use_headless=1
+    elif [ "$arch" = "x86_64" ] || [ "$arch" = "amd64" ]; then
+        if [ ! -e /lib64/ld-linux-x86-64.so.2 ] && [ ! -e /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 ]; then
+            use_headless=1
+        fi
+    fi
+fi
+
 case "$arch" in
     x86_64|amd64)
-        primary_target="x86_64-unknown-linux-musl"
-        fallback_target="x86_64-unknown-linux-gnu"
+        if [ "$use_headless" = "1" ]; then
+            primary_target="x86_64-unknown-linux-musl"
+            fallback_target="x86_64-unknown-linux-gnu"
+        else
+            primary_target="x86_64-unknown-linux-gnu"
+            fallback_target="x86_64-unknown-linux-musl"
+        fi
         ;;
     aarch64|arm64)
-        primary_target="aarch64-unknown-linux-musl"
-        fallback_target="aarch64-unknown-linux-gnu"
+        if [ "$use_headless" = "1" ]; then
+            primary_target="aarch64-unknown-linux-musl"
+            fallback_target="aarch64-unknown-linux-gnu"
+        else
+            primary_target="aarch64-unknown-linux-gnu"
+            fallback_target="aarch64-unknown-linux-musl"
+        fi
         ;;
     *)
         echo "No prebuilt binary for $arch yet. Build from source instead:" >&2
@@ -217,6 +240,12 @@ mv -f "$tmp_dest" "${INSTALL_DIR}/${APP}"
 tmp_dest=""
 
 echo "Installed $("${INSTALL_DIR}/${APP}" --version) to ${INSTALL_DIR}/${APP}"
+
+if [ "$use_headless" != "1" ] && [ "${PATHOFBUTTPLUG2_NO_DESKTOP_ENTRY:-0}" != "1" ]; then
+    if "${INSTALL_DIR}/${APP}" desktop-entry install >/dev/null 2>&1; then
+        echo "Registered desktop app launcher shortcut & icon (Path of Buttplug 2)."
+    fi
+fi
 
 case ":${PATH}:" in
     *":${INSTALL_DIR}:"*) ;;

@@ -142,6 +142,15 @@ try {
 
     $Ver = & $ExeDst --version
     Write-Host "Installed $Ver to $ExeDst"
+
+    if ($env:PATHOFBUTTPLUG2_NO_DESKTOP_ENTRY -ne "1") {
+        try {
+            & $ExeDst desktop-entry install | Out-Null
+            Write-Host "Created Start Menu shortcut: Path of Buttplug 2"
+        } catch {
+            Write-Host "Note: Start Menu shortcut creation skipped ($($_.Exception.Message))"
+        }
+    }
 } finally {
     Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
 }

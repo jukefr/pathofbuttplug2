@@ -28,9 +28,40 @@ jobs:
       - run: cargo fmt --check
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+
+  build-linux-gnu:
+    name: Build Linux Desktop App (x86_64-unknown-linux-gnu)
+    needs: check
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release desktop binary
+        run: cargo build --release --target x86_64-unknown-linux-gnu
+      - name: Verify executable, package archive, and checksum
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: x86_64-unknown-linux-gnu
+        run: |
+          mkdir -p dist
+          cp "target/${TARGET}/release/${APP_NAME}" "dist/${APP_NAME}"
+          chmod 755 "dist/${APP_NAME}"
+          "dist/${APP_NAME}" --version
+          tar -C dist -czf "dist/${APP_NAME}-${TAG}-${TARGET}.tar.gz" "${APP_NAME}"
+          (cd dist && sha256sum "${APP_NAME}-${TAG}-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-x86_64-unknown-linux-gnu
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS-*.txt
 
   build-linux-musl:
-    name: Build static Linux musl (${{ matrix.target }})
+    name: Build static Linux musl headless/TUI (${{ matrix.target }})
     needs: check
     runs-on: ubuntu-latest
     strategy:
@@ -54,7 +85,7 @@ jobs:
             "${IMAGE}" \
             sh -eu -c '
               apk add --no-cache musl-dev gcc
-              cargo build --release --target "$1"
+              cargo build --release --no-default-features --target "$1"
               cp "/tmp/cargo-target/$1/release/$2" "/src/dist/$2"
               chmod 755 "/src/dist/$2"
               chown "$3:$4" "/src/dist/$2"
@@ -151,7 +182,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [build-linux-musl, build-windows]
+    needs: [build-linux-gnu, build-linux-musl, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
