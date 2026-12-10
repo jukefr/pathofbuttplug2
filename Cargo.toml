@@ -1,6 +1,6 @@
 [package]
 name = "pathofbuttplug2"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2024"
 description = "Cross-platform Buttplug v4 haptic bridge for Path of Exile 2 with a built-in Buttplug server and Intiface Central support"
 license = "GPL-3.0-or-later"
