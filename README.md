@@ -8,9 +8,11 @@ Cross-platform Rust Buttplug v4 haptic bridge for Path of Exile 2 that reacts to
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](https://github.com/jukefr/pathofbuttplug2/blob/main/LICENSE)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-Support-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white)](https://ko-fi.com/cmoswipe)
 
+![Path of Buttplug 2 Desktop App reacting to mock Path of Exile 2 loot drops and Client.txt level-ups with a live vibrating device visualizer, pattern studio, and taskbar tray menu](./assets/desktop-preview.gif)
+
 ## Install
 
-Linux (static binary, SHA-256 verified):
+Linux (Desktop App + terminal TUI/CLI, SHA-256 verified; set `PATHOFBUTTPLUG2_HEADLESS=1` for static musl CLI/TUI):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/jukefr/pathofbuttplug2/main/install.sh | sh
@@ -35,12 +37,15 @@ cargo install --git https://github.com/jukefr/pathofbuttplug2.git
 - Generates lossless `.wav` filter sound packs in audible dual-tone or stealth ultrasonic (`16.3-19.0 kHz`) modes, and embeds ultrasonic watermarks into existing NeverSink or FilterBlade drop sounds.
 - Includes non-audio detectors: a `Client.txt` log watcher for deaths, level ups, whispers, and zone changes, plus an optional silent screen RGB label scanner for custom loot filter borders.
 - Includes a built-in Buttplug v4 server (direct Bluetooth LE via `btleplug` and optional WiFi/DIY WebSocket devices, using the compiled-in Buttplug device database) so you do not need Intiface Central installed, while keeping full support for external Intiface Central (`ws://127.0.0.1:12345`).
-- Supports automatic reconnect, higher-priority preemption (a `jackpot` cuts off a `trash` pulse), safety intensity caps, emergency stop, a local HTTP API, CLI pairing (`pathofbuttplug2 pair`), and a fullscreen TUI.
+- Supports automatic reconnect, higher-priority preemption (a `jackpot` cuts off a `trash` pulse), safety intensity caps, emergency stop, a local HTTP API, a full native Desktop App with a live taskbar/system tray icon (minimize-to-tray background daemon, visual pattern editor, guided Setup Wizard, file pickers, offline DSP tester), CLI pairing (`pathofbuttplug2 pair`), and a fullscreen terminal TUI (`pathofbuttplug2 tui`).
 
 ## Quick start
 
 ```bash
-pathofbuttplug2                                    # first launch opens the Setup Wizard (loot filter, WAV cues, server, vibrations)
+pathofbuttplug2                                    # opens the native Desktop App + system tray icon (falls back to TUI over SSH)
+pathofbuttplug2 tui                                # open the fullscreen terminal TUI dashboard anytime
+pathofbuttplug2 daemon                             # start minimized in the taskbar/system tray (or `daemon stop` / `daemon show`)
+pathofbuttplug2 desktop-entry install --autostart  # add App Menu / Start Menu shortcut & optional launch-at-login
 pathofbuttplug2 pair --embedded                    # switch to built-in Buttplug server, scan Bluetooth LE, pair & test a toy
 pathofbuttplug2 server status                      # check server mode, Bluetooth adapter readiness, and connected toys
 pathofbuttplug2 wizard                             # re-run the Setup Wizard anytime (or --classic / --yes)
@@ -48,7 +53,7 @@ pathofbuttplug2 vibes                              # view/edit per-tier vibratio
 pathofbuttplug2 test-audio ./sounds/6jackpot.wav   # verify detection offline before mapping
 ```
 
-Inside the TUI, press `d` for Devices & Pairing (switch Built-in Server / Intiface Central, scan, pick a toy, test), `w` for the Setup Wizard, `v` for the Vibration Editor (edit steps, presets, cooldowns, live-test), `1` through `6` to test tiers, `Space` for emergency stop, and `Ctrl+,` or `F2` for Settings.
+In the Desktop App, closing the window keeps the haptic daemon and detectors running in your system tray or taskbar icon. Click the icon to show or hide the window, or right-click it for live toy and audio status, quick tier tests, detector and safety toggles, Emergency Stop, and Quit Daemon. Inside the terminal TUI (`pathofbuttplug2 tui`), press `d` for Devices & Pairing, `w` for the Setup Wizard, `v` for the Vibration Editor, `1` through `6` to test tiers, `Space` for emergency stop, and `Ctrl+,` or `F2` for Settings.
 
 ## Docs
 

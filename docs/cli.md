@@ -3,7 +3,11 @@
 ## CLI commands
 
 ```bash
-pathofbuttplug2                                      # unified TUI dashboard (opens Setup Wizard on first launch)
+pathofbuttplug2                                      # native Desktop App + taskbar/tray icon (falls back to TUI over SSH)
+pathofbuttplug2 gui --minimized                      # launch Desktop App directly into the system tray (aliases: desktop, app)
+pathofbuttplug2 tui                                  # fullscreen terminal TUI dashboard (or `pathofbuttplug2 --tui`)
+pathofbuttplug2 daemon                               # start background tray daemon (or `daemon show` / `daemon stop`)
+pathofbuttplug2 desktop-entry install --autostart    # install App Menu / Start Menu shortcut & launch-at-login (aliases: shortcut, launcher)
 pathofbuttplug2 wizard                               # interactive Setup Wizard (TUI modal; alias: --init, setup)
 pathofbuttplug2 wizard --classic                     # plain-terminal prompt wizard (headless / SSH)
 pathofbuttplug2 wizard --yes --mode ultrasonic       # non-interactive setup using auto-detected PoE2 paths
@@ -81,3 +85,5 @@ When running `serve` or `run` (unless `--no-http` is set), `pathofbuttplug2` lis
 - `POST /bridge/scan/start` and `POST /bridge/scan/stop`: Start/restart or stop device scanning.
 - `POST /bridge/select`: Update and persist preferred device name (`{"device_name": "Lovense Lush"}` or `{"device_name": null}` for auto-pick).
 - `POST /bridge/test`: Send a gentle safety-clamped confirmation pulse, or pass `{"tier": "rare"}` to preview a configured tier pattern (ignores tier cooldowns and disabled tiers while enforcing safety caps).
+- `POST /ui/show`: Focus and present a running Desktop App dashboard window (used for single-instance launches and `pathofbuttplug2 daemon show`).
+- `POST /shutdown`: Emergency-stop all toys and trigger graceful daemon shutdown (used by `pathofbuttplug2 daemon stop`).

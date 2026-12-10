@@ -27,6 +27,12 @@ simulated_device = false
 # device_config_path = "/path/to/buttplug-device-config-v5.json"
 # user_device_config_path = "/path/to/user-device-config.json"
 
+[desktop]
+minimize_to_tray = true
+start_minimized = false
+show_tray_icon = true
+check_updates_on_startup = true
+
 [safety]
 max_intensity = 1.0
 intensity_scale = 1.0
@@ -86,9 +92,11 @@ Optional `Client.txt` game event tiers:
 - `whisper` (priority 3, disabled by default)
 - `area_entered` (priority 1, disabled by default)
 
-## TUI controls and themes
+## Desktop app, tray icon, and TUI controls
 
-Running `pathofbuttplug2` in an interactive terminal opens the fullscreen dashboard:
+Running `pathofbuttplug2` on a graphical desktop opens the native Desktop App with a live audio DSP meter, Devices & Bluetooth pairing, Vibration Studio, Guided Setup Wizard, Sound Pack & Watermark Studio, Offline Audio Tester, full Settings, and a live taskbar or system tray icon. Closing the window parks the daemon in the system tray while keeping PoE2 detection and haptics active; right-click the tray icon to inspect status, test tiers, trigger Emergency Stop, or select Quit Daemon.
+
+Running `pathofbuttplug2 tui` (or `pathofbuttplug2 --tui`, or running over SSH without a GUI display) opens the fullscreen terminal TUI dashboard:
 
 | Key | Action |
 | --- | --- |
