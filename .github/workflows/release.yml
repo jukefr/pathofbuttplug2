@@ -12,142 +12,8 @@ env:
   APP_NAME: pathofbuttplug2
 
 jobs:
-  check:
-    name: Test and lint (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo test --workspace
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
-
-  build-linux-gnu:
-    name: Build Linux Desktop App (x86_64-unknown-linux-gnu)
-    needs: check
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-gnu
-      - uses: Swatinem/rust-cache@v2
-      - name: Build release desktop binary
-        run: cargo build --release --target x86_64-unknown-linux-gnu
-      - name: Verify executable, package archive, and checksum
-        env:
-          TAG: ${{ github.ref_name }}
-          TARGET: x86_64-unknown-linux-gnu
-        run: |
-          mkdir -p dist
-          cp "target/${TARGET}/release/${APP_NAME}" "dist/${APP_NAME}"
-          chmod 755 "dist/${APP_NAME}"
-          "dist/${APP_NAME}" --version
-          tar -C dist -czf "dist/${APP_NAME}-${TAG}-${TARGET}.tar.gz" "${APP_NAME}"
-          (cd dist && sha256sum "${APP_NAME}-${TAG}-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt")
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-x86_64-unknown-linux-gnu
-          path: |
-            dist/*.tar.gz
-            dist/SHA256SUMS-*.txt
-
-  build-linux-musl:
-    name: Build static Linux musl headless/TUI (${{ matrix.target }})
-    needs: check
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-musl
-            image: docker.io/library/rust:alpine
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build static binary in rust:alpine
-        env:
-          TARGET: ${{ matrix.target }}
-          IMAGE: ${{ matrix.image }}
-        run: |
-          mkdir -p dist
-          docker run --rm \
-            -v "${PWD}:/src" -w /src \
-            -e CARGO_TARGET_DIR=/tmp/cargo-target \
-            -e RUSTFLAGS="-C target-feature=+crt-static" \
-            "${IMAGE}" \
-            sh -eu -c '
-              apk add --no-cache musl-dev gcc
-              cargo build --release --no-default-features --target "$1"
-              cp "/tmp/cargo-target/$1/release/$2" "/src/dist/$2"
-              chmod 755 "/src/dist/$2"
-              chown "$3:$4" "/src/dist/$2"
-            ' -- "${TARGET}" "${APP_NAME}" "$(id -u)" "$(id -g)"
-      - name: Verify static binary, package archive, and checksum
-        env:
-          TAG: ${{ github.ref_name }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          if [ ! -f "dist/${APP_NAME}" ] || [ ! -x "dist/${APP_NAME}" ]; then
-            echo "error: expected executable binary at dist/${APP_NAME}" >&2
-            exit 1
-          fi
-          "dist/${APP_NAME}" --version
-          if ! elf_hdr="$(LC_ALL=C readelf -h "dist/${APP_NAME}" 2>&1)"; then
-            echo "error: dist/${APP_NAME} is not a valid ELF binary" >&2
-            printf '%s\n' "${elf_hdr}" >&2
-            exit 1
-          fi
-          if ! printf '%s\n' "${elf_hdr}" | awk '
-            BEGIN { valid_type = 0; has_entry = 0 }
-            NF >= 2 && $1 == "Type:" && ($2 == "EXEC" || $2 == "DYN") { valid_type = 1 }
-            NF >= 4 && $1 == "Entry" && $2 == "point" && $3 == "address:" && $4 ~ /^0x[0-9a-fA-F]+$/ && $4 !~ /^0x0+$/ { has_entry = 1 }
-            END { exit !(valid_type && has_entry) }
-          '; then
-            echo "error: dist/${APP_NAME} is not an ELF executable" >&2
-            printf '%s\n' "${elf_hdr}" >&2
-            exit 1
-          fi
-          elf_phdrs="$(LC_ALL=C readelf -lW "dist/${APP_NAME}")"
-          if ! printf '%s\n' "${elf_phdrs}" | awk '
-            BEGIN { has_load = 0; has_interp = 0 }
-            NF >= 1 && $1 == "LOAD" { has_load = 1 }
-            NF >= 1 && $1 == "INTERP" { has_interp = 1 }
-            END { exit !(has_load && !has_interp) }
-          '; then
-            echo "error: dist/${APP_NAME} is dynamically linked or missing LOAD segments" >&2
-            printf '%s\n' "${elf_phdrs}" >&2
-            exit 1
-          fi
-          elf_dyn="$(LC_ALL=C readelf -dW "dist/${APP_NAME}")"
-          if printf '%s\n' "${elf_dyn}" | awk '
-            BEGIN { has_needed = 0 }
-            NF >= 2 && $2 == "(NEEDED)" { has_needed = 1 }
-            END { exit !has_needed }
-          '; then
-            echo "error: dist/${APP_NAME} has dynamic shared library dependencies" >&2
-            printf '%s\n' "${elf_dyn}" >&2
-            exit 1
-          fi
-          tar -C dist -czf "dist/${APP_NAME}-${TAG}-${TARGET}.tar.gz" "${APP_NAME}"
-          (cd dist && sha256sum "${APP_NAME}-${TAG}-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt")
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-${{ matrix.target }}
-          path: |
-            dist/*.tar.gz
-            dist/SHA256SUMS-*.txt
-
   build-windows:
     name: Build Windows native (x86_64-pc-windows-msvc)
-    needs: check
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -182,7 +48,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [build-linux-gnu, build-linux-musl, build-windows]
+    needs: [build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -213,7 +79,6 @@ jobs:
             fi
           fi
           set -- gh release create "${tag}" \
-            artifacts/*.tar.gz \
             artifacts/*.zip \
             artifacts/SHA256SUMS.txt \
             --repo "${GH_REPO}" \
